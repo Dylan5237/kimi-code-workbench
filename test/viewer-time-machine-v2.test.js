@@ -1,0 +1,373 @@
+import assert from 'node:assert/strict'
+import { promises as fs } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { createRequire } from 'node:module'
+import test from 'node:test'
+
+const require = createRequire(import.meta.url)
+const {
+  createTimeMachine,
+  createTmInProcessAdapter
+} = require('../src/viewer/time-machine.cjs')
+
+function git(cwd, args) {
+  return execFileSync('git', ['-C', cwd, ...args], {
+    encoding: 'utf8',
+    windowsHide: true
+  })
+}
+
+function makeArtifact(id, file, timestamp, type = 'modified') {
+  return {
+    id,
+    path: file,
+    name: path.basename(file),
+    ext: path.extname(file),
+    type,
+    timestamp,
+    size: 4,
+    stats: { added: 1, removed: 1 },
+    diff: [{ type: 'add', text: 'x' }]
+  }
+}
+
+function record(machine, artifact, before, after) {
+  machine.recordChange({ artifact, beforeContent: before, afterContent: after })
+}
+
+async function fileExists(target) {
+  try {
+    await fs.stat(target)
+    return true
+  } catch {
+    return false
+  }
+}
+
+test('v2 布局与增量提交: 两次 flush 只落 payload+manifest+index, 不再写 v1 全量文件', async t => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'kimi-tmv2-layout-'))
+  const configDir = path.join(tempRoot, 'config')
+  await fs.mkdir(configDir, { recursive: true })
+
+  const profiles = []
+  const machine = createTimeMachine({
+    configDir,
+    checkpointDelay: 10,
+    onProfile: (label, detail) => profiles.push(`${label} ${detail}`)
+  })
+  // t.after 按注册顺序执行: 先 close 排空写盘, 再 rm 清理, 否则 close 的
+  // 元数据补写会与 rm 并发把目录重建出来 (ENOTEMPTY)
+  t.after(async () => { await machine.close() })
+  t.after(() => fs.rm(tempRoot, { recursive: true, force: true }))
+  await machine.setContext({ id: 'kimi:layout', label: '布局', root: tempRoot })
+
+  const big = 'line\n'.repeat(4000)
+  record(machine, makeArtifact('a1', 'one.md', 1000), '', big)
+  await machine.flush()
+  record(machine, makeArtifact('a2', 'two.md', 2000, 'created'), '', big + 'tail\n')
+  await machine.flush()
+
+  const v2Dir = path.join(configDir, 'time-machine', 'v2')
+  const indexPath = path.join(v2Dir, 'index.json')
+  const index = JSON.parse(await fs.readFile(indexPath, 'utf8'))
+  assert.equal(index.version, 2)
+  assert.equal(index.sessions.length, 1)
+  const key = index.sessions[0].key
+  const manifestPath = path.join(v2Dir, 'sessions', key, 'manifest.json')
+  const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'))
+  assert.equal(manifest.checkpoints.length, 2)
+  const payloadDir = path.join(v2Dir, 'sessions', key, 'checkpoints')
+  const payloads = (await fs.readdir(payloadDir)).filter(name => name.endsWith('.json.gz'))
+  assert.equal(payloads.length, 2)
+
+  // 增量: 第二次提交的写入量只与该检查点自身相关, 远小于"全量重写"的体积
+  const commitMarks = profiles.filter(entry => entry.startsWith('tm-commit '))
+  assert.equal(commitMarks.length, 2)
+  const bytesSecond = Number(commitMarks[1].match(/bytes=(\d+)/)[1])
+  const fullRewriteBytes = (big.length + big.length) * 2
+  assert.ok(bytesSecond < fullRewriteBytes / 10, `commit#2 bytes=${bytesSecond} 应远小于全量重写 ${fullRewriteBytes}`)
+
+  // v1 全量文件从未创建
+  assert.equal(await fileExists(path.join(configDir, 'time-machine', 'sessions.json')), false)
+  // onChange 广播的检查点摘要保持 v1 形状(无 artifact 负载条目)
+  assert.equal(machine.getState().checkpoints.length, 2)
+})
+
+test('重启重建: 新机器经公共 API 还原会话与检查点顺序/字段', async t => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'kimi-tmv2-restart-'))
+  const configDir = path.join(tempRoot, 'config')
+  await fs.mkdir(configDir, { recursive: true })
+
+  const machine = createTimeMachine({ configDir, checkpointDelay: 10 })
+  await machine.setContext({ id: 'kimi:restart', label: '重启', root: tempRoot })
+  record(machine, makeArtifact('r1', 'a.md', 1000), '', 'a')
+  const first = await machine.flush()
+  record(machine, makeArtifact('r2', 'b.md', 2000), '', 'b')
+  const second = await machine.flush()
+  const before = machine.getState()
+  await machine.close()
+
+  const reloaded = createTimeMachine({ configDir, checkpointDelay: 10 })
+  t.after(async () => { await reloaded.close() })
+  t.after(() => fs.rm(tempRoot, { recursive: true, force: true }))
+  await reloaded.setContext({ id: 'kimi:restart', label: '重启', root: tempRoot })
+  const after = reloaded.getState()
+
+  assert.deepEqual(
+    after.checkpoints.map(summary => summary.id),
+    [second.id, first.id]
+  )
+  assert.equal(after.session.id, before.session.id)
+  assert.equal(after.session.label, before.session.label)
+  assert.equal(after.session.root, before.session.root)
+  assert.equal(after.session.startedAt, before.session.startedAt)
+  // v1 语义: setContext 携带 label 命中既有会话会刷新 updatedAt, 只保证不倒退
+  assert.ok(after.session.updatedAt >= before.session.updatedAt)
+  assert.equal(after.canFork, before.canFork)
+  assert.deepEqual(after.checkpoints[0].files, before.checkpoints[0].files)
+  // 重启后 getArtifactChanges 仍给出完整条目(id/diff 保留, 内容字段剥离)
+  const changes = reloaded.getArtifactChanges()
+  assert.equal(changes.length, 2)
+  assert.equal(changes[0].id, 'r2')
+  assert.equal(changes[0].timestamp, 2000)
+  assert.equal(Object.hasOwn(changes[0], 'afterContent'), false)
+  assert.ok(Array.isArray(changes[0].diff))
+})
+
+test('getCheckpoint 异步读取负载(剥离 git patch/untracked)且 forkCheckpoint 仍恢复内容', async t => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'kimi-tmv2-detail-'))
+  const repo = path.join(tempRoot, 'project')
+  const configDir = path.join(tempRoot, 'config')
+  await fs.mkdir(repo, { recursive: true })
+  git(repo, ['init'])
+  git(repo, ['config', 'user.name', 'Test User'])
+  git(repo, ['config', 'user.email', 'test@example.com'])
+  await fs.writeFile(path.join(repo, 'README.md'), '# Before\n')
+  git(repo, ['add', 'README.md'])
+  git(repo, ['commit', '-m', 'initial'])
+
+  const machine = createTimeMachine({ configDir, checkpointDelay: 10 })
+  t.after(async () => {
+    await machine.close()
+    await fs.rm(tempRoot, { recursive: true, force: true })
+  })
+  await machine.setContext({ id: 'kimi:detail', label: '详情', root: repo })
+  await fs.writeFile(path.join(repo, 'README.md'), '# After\n')
+  record(machine, makeArtifact('d1', 'README.md', 1000), '# Before\n', '# After\n')
+  const checkpoint = await machine.flush()
+  assert.equal(checkpoint.git.available, true, checkpoint.git.error)
+
+  // 异步详情: 变更内容完整, git 负载已按 v1 语义剥离 patch/untracked
+  const detail = await machine.getCheckpoint(checkpoint.id)
+  assert.equal(detail.id, checkpoint.id)
+  assert.equal(detail.changes[0].afterContent, '# After\n')
+  assert.equal(detail.git.available, true)
+  assert.ok(Array.isArray(detail.git.status))
+  assert.equal(Object.hasOwn(detail.git, 'patch'), false)
+  assert.equal(Object.hasOwn(detail.git, 'untracked'), false)
+  assert.equal(detail.git.repoRoot, checkpoint.git.repoRoot)
+
+  // 重启后经适配器读负载, fork 仍能恢复文件内容
+  await machine.close()
+  const reloaded = createTimeMachine({ configDir, checkpointDelay: 10 })
+  await reloaded.setContext({ id: 'kimi:detail', label: '详情', root: repo })
+  const target = path.join(tempRoot, 'fork')
+  const result = await reloaded.forkCheckpoint({
+    checkpointId: checkpoint.id,
+    branchName: 'time-machine/v2-detail',
+    targetPath: target
+  })
+  assert.equal(result.target, target)
+  assert.equal(
+    (await fs.readFile(path.join(target, 'README.md'), 'utf8')).replace(/\r\n/g, '\n'),
+    '# After\n'
+  )
+  await reloaded.close()
+})
+
+test('迁移期间的新检查点内存缓冲, v2 激活后补写, v1 文件字节不变', async t => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'kimi-tmv2-migrate-'))
+  const configDir = path.join(tempRoot, 'config')
+  const tmDir = path.join(configDir, 'time-machine')
+  await fs.mkdir(tmDir, { recursive: true })
+
+  const v1Sessions = {
+    version: 1,
+    sessions: [
+      {
+        id: 'kimi:old-a',
+        label: '旧任务 A',
+        root: path.join(tempRoot, 'old-a'),
+        startedAt: 100,
+        updatedAt: 300,
+        checkpoints: [
+          {
+            id: 'old-cp-1',
+            timestamp: 200,
+            title: '修改 a.md',
+            changes: [makeArtifact('oa1', 'a.md', 200)],
+            git: { available: false, error: '' }
+          }
+        ]
+      },
+      {
+        id: 'kimi:old-b',
+        label: '旧任务 B',
+        root: path.join(tempRoot, 'old-b'),
+        startedAt: 400,
+        updatedAt: 600,
+        checkpoints: [
+          {
+            id: 'old-cp-2',
+            timestamp: 500,
+            title: '修改 b.md',
+            changes: [makeArtifact('ob1', 'b.md', 500)],
+            git: { available: false, error: '' }
+          }
+        ]
+      }
+    ]
+  }
+  const legacyPath = path.join(tmDir, 'sessions.json')
+  await fs.mkdir(path.join(tempRoot, 'old-a'), { recursive: true })
+  await fs.mkdir(path.join(tempRoot, 'old-b'), { recursive: true })
+  await fs.writeFile(legacyPath, JSON.stringify(v1Sessions))
+  const legacyText = await fs.readFile(legacyPath, 'utf8')
+
+  // 注入慢迁移: 包装进程内适配器, migrate 完成由测试闸门控制
+  let factoryCalls = 0
+  let releaseMigrate
+  let migrateEntered
+  const migrateEnteredPromise = new Promise(resolve => { migrateEntered = resolve })
+  const gate = new Promise(resolve => { releaseMigrate = resolve })
+  let base = null
+  const profiles = []
+  const machine = createTimeMachine({
+    configDir,
+    checkpointDelay: 10,
+    adapterFactory: ({ dir, onProfile }) => {
+      factoryCalls += 1
+      if (factoryCalls === 1) {
+        base = createTmInProcessAdapter({ dir, onProfile })
+        return Promise.resolve({
+          ...base,
+          migrate: () => {
+            migrateEntered()
+            return gate.then(() => base.migrate())
+          }
+        })
+      }
+      return Promise.resolve(base)
+    },
+    onProfile: (label, detail) => profiles.push(`${label} ${detail}`)
+  })
+  t.after(async () => { await machine.close() })
+  t.after(() => fs.rm(tempRoot, { recursive: true, force: true }))
+
+  await machine.setContext({ id: 'kimi:live', label: '现役', root: tempRoot })
+  await migrateEnteredPromise // 迁移已启动但未完成
+  record(machine, makeArtifact('n1', 'live.md', 900, 'created'), '', 'live')
+  const buffered = await machine.flush() // 迁移中 flush 必须解析(缓冲不落库)
+  assert.equal(machine.getState().checkpoints.length, 1)
+  assert.equal(buffered.id, machine.getState().checkpoints[0].id)
+
+  releaseMigrate()
+  await machine.close() // close 排空迁移与缓冲提交
+
+  // v1 文件未被改写
+  assert.equal(await fs.readFile(legacyPath, 'utf8'), legacyText)
+
+  // 新机器同时看到迁移来的检查点与迁移期的新检查点
+  const fresh = createTimeMachine({ configDir, checkpointDelay: 10 })
+  await fresh.setContext({ id: 'kimi:old-b', label: '旧任务 B', root: path.join(tempRoot, 'old-b') })
+  assert.deepEqual(fresh.getState().checkpoints.map(summary => summary.id), ['old-cp-2'])
+  await fresh.setContext({ id: 'kimi:live', label: '现役', root: tempRoot })
+  const liveState = fresh.getState()
+  assert.deepEqual(liveState.checkpoints.map(summary => summary.id), [buffered.id])
+  const liveDetail = await fresh.getCheckpoint(buffered.id)
+  assert.equal(liveDetail.changes[0].afterContent, 'live')
+  await fresh.close()
+
+  assert.ok(profiles.some(entry => entry.startsWith('tm-migration-start ')))
+  assert.ok(profiles.some(entry => entry.startsWith('tm-migration-complete ')))
+  assert.ok(profiles.some(entry => entry.startsWith('tm-migration-session ')))
+})
+
+test('适配器失败降级: commit 一次非发布错误触发限次重启, 读写路径不抛, 最终落库', async t => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'kimi-tmv2-degrade-'))
+  const configDir = path.join(tempRoot, 'config')
+  await fs.mkdir(configDir, { recursive: true })
+
+  let calls = 0
+  let failedOnce = false
+  const profiles = []
+  const flakyAdapter = {
+    ping: async () => ({ pong: true }),
+    boot: async () => ({ mode: 'empty', sessions: [], bytesRead: 0 }),
+    readV1Legacy: async () => ({ sessions: [], bytesRead: 0 }),
+    readCheckpoint: async () => { const error = new Error('not found'); error.code = 'TM_CHECKPOINT_NOT_FOUND'; throw error },
+    upsertSession: async () => ({ bytesWritten: 0, evictedSessions: [] }),
+    migrate: async () => { throw new Error('unexpected migrate') },
+    commit: () => {
+      if (!failedOnce) {
+        failedOnce = true
+        return Promise.reject(new Error('injected commit failure'))
+      }
+      return Promise.resolve({ bytesWritten: 10, evictedPayloads: [], evictedSessions: [] })
+    },
+    dispose: async () => {}
+  }
+  const machine = createTimeMachine({
+    configDir,
+    checkpointDelay: 10,
+    adapterFactory: ({ dir }) => {
+      calls += 1
+      if (calls === 1) return Promise.resolve(flakyAdapter)
+      return Promise.resolve(createTmInProcessAdapter({ dir }))
+    },
+    onProfile: (label, detail) => profiles.push(`${label} ${detail}`)
+  })
+  t.after(async () => { await machine.close() })
+
+  await machine.setContext({ id: 'kimi:degrade', label: '降级', root: tempRoot })
+  assert.doesNotThrow(() => {
+    record(machine, makeArtifact('g1', 'x.md', 1000), '', 'x')
+    machine.getState()
+  })
+  const checkpoint = await machine.flush() // 重启策略内重试, flush 最终解析
+  assert.equal(checkpoint.id, machine.getState().checkpoints[0].id)
+  assert.equal(calls, 2)
+  assert.ok(profiles.some(entry => entry.startsWith('tm-worker-restart ')))
+  assert.equal(profiles.filter(entry => entry.startsWith('tm-commit ')).length, 1)
+
+  // 重启后落库真实发生: 新机器看得到
+  await machine.close()
+  const fresh = createTimeMachine({ configDir, checkpointDelay: 10 })
+  t.after(async () => { await fresh.close() })
+  t.after(() => fs.rm(tempRoot, { recursive: true, force: true }))
+  await fresh.setContext({ id: 'kimi:degrade', label: '降级', root: tempRoot })
+  assert.deepEqual(fresh.getState().checkpoints.map(summary => summary.id), [checkpoint.id])
+})
+
+test('close 排空: flush 后 close, 新引导可见检查点; 测试进程退出证明无孤儿 worker', async t => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'kimi-tmv2-close-'))
+  const configDir = path.join(tempRoot, 'config')
+  await fs.mkdir(configDir, { recursive: true })
+  t.after(() => fs.rm(tempRoot, { recursive: true, force: true }))
+
+  const machine = createTimeMachine({ configDir, checkpointDelay: 10 })
+  await machine.setContext({ id: 'kimi:close', label: '关闭', root: tempRoot })
+  record(machine, makeArtifact('c1', 'z.md', 1000), '', 'z')
+  await machine.flush()
+  await machine.close()
+
+  const fresh = createTimeMachine({ configDir, checkpointDelay: 10 })
+  await fresh.setContext({ id: 'kimi:close', label: '关闭', root: tempRoot })
+  const state = fresh.getState()
+  assert.equal(state.checkpoints.length, 1)
+  assert.equal(state.checkpoints[0].files[0].path, 'z.md')
+  await fresh.close()
+  // 到达此处即说明没有未终止的 worker 拖住测试运行器
+})

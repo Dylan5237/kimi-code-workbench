@@ -1,7 +1,9 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const { execFile } = require('node:child_process')
+const { Worker } = require('node:worker_threads')
 const { createLineDiff } = require('./diff.cjs')
+const { createStore, sessionKey, summarizePlus } = require('./time-machine-store.cjs')
 
 const MAX_SESSIONS = 20
 const MAX_CHECKPOINTS = 40
@@ -9,20 +11,195 @@ const MAX_ARTIFACTS = 100
 const MAX_PATCH_BYTES = 8 * 1024 * 1024
 const MAX_UNTRACKED_BYTES = 10 * 1024 * 1024
 const MAX_UNTRACKED_FILE_BYTES = 2 * 1024 * 1024
+const MAX_CRASH_RESTARTS = 2
 const TRANSIENT_DIR_PREFIXES = ['tmp-', 'temp-', 'tmp_', 'temp_']
 const TRANSIENT_FILE_SUFFIXES = ['.tmp', '.draft.md', '.draft.json', '.draft.html']
 const TRANSIENT_DIR_NAMES = new Set(['tmp'])
+const OPERATIONAL_CODES = new Set(['TM_PUBLISH_FAILED', 'TM_CHECKPOINT_NOT_FOUND', 'TM_CHECKPOINT_CORRUPT'])
 
-function createTimeMachine({ configDir, onChange = () => {}, checkpointDelay = 3700 }) {
+function createTimeMachine({
+  configDir,
+  onChange = () => {},
+  checkpointDelay = 3700,
+  adapterFactory = defaultTimeMachineAdapterFactory,
+  onProfile = () => {}
+}) {
   const storageDir = path.join(configDir, 'time-machine')
-  const storagePath = path.join(storageDir, 'sessions.json')
-  let sessions = loadSessions(storagePath)
+  // 主线程内存 = 会话元数据 + 摘要(summaryPlus, 含去内容副本的 artifact 条目)。
+  // 完整负载只在 flush 构建瞬间与未落库缓冲(unpersisted)中存在于主线程。
+  let sessions = []
   let activeSession = null
   let checkpointTimer = null
   let pendingChanges = []
   let operationQueue = Promise.resolve()
+  let mode = 'empty'
+  let migrationState = 'idle' // idle | running | done | failed
+  let migrationPromise = null
+  let legacyBytes = 0
+  const unpersisted = new Map() // checkpointId → { session, checkpoint }
+  const dirtySessions = new Set() // v2 激活后需要补写元数据的会话 key
+  const persistPromises = new Set() // 在途元数据写, close 时统一排空
+  let adapter = null
+  let adapterPromise = null
+  let adapterEpoch = 0
+  let restartCount = 0
+  let degraded = false
+  let closed = false
+
+  function sessionMeta(session) {
+    return {
+      id: session.id,
+      label: session.label,
+      root: session.root,
+      startedAt: session.startedAt,
+      updatedAt: session.updatedAt
+    }
+  }
+
+  function normalizeSessions(list) {
+    return (Array.isArray(list) ? list : []).map(session => ({
+      ...session,
+      checkpoints: Array.isArray(session.checkpoints) ? session.checkpoints : []
+    }))
+  }
+
+  // ---- 适配器生命周期与崩溃策略: 非操作性错误 → 销毁重造(≤2 次), 之后进程内降级 ----
+
+  function ensureAdapter() {
+    if (adapter) return Promise.resolve(adapter)
+    if (!adapterPromise) {
+      const epoch = adapterEpoch
+      adapterPromise = Promise.resolve()
+        .then(() => adapterFactory({ dir: storageDir, onProfile }))
+        .then(instance => {
+          if (epoch !== adapterEpoch) {
+            // 机器已在工厂在途期间关闭: 立即回收迟到实例, 避免孤儿 worker
+            void instance.dispose().catch(() => {})
+            throw new Error('time-machine closed during adapter creation')
+          }
+          adapter = instance
+          return instance
+        })
+        .catch(err => { adapterPromise = null; throw err })
+    }
+    return adapterPromise
+  }
+
+  async function disposeAdapter() {
+    adapterEpoch += 1
+    const current = adapter
+    adapter = null
+    adapterPromise = null
+    if (current) await current.dispose().catch(() => {})
+  }
+
+  async function handleAdapterCrash(err) {
+    restartCount += 1
+    const reason = String((err && err.message) || err).slice(0, 120)
+    onProfile('tm-worker-restart', `attempt=${restartCount} reason=${reason}`)
+    await disposeAdapter()
+    if (restartCount > MAX_CRASH_RESTARTS) {
+      degraded = true
+      adapter = createTmInProcessAdapter({ dir: storageDir, onProfile })
+      adapterPromise = Promise.resolve(adapter)
+    }
+  }
+
+  function isOperationalError(err) {
+    return Boolean(err && OPERATIONAL_CODES.has(err.code))
+  }
+
+  async function withAdapter(fn) {
+    for (;;) {
+      let instance
+      try {
+        instance = await ensureAdapter()
+        if (!bootedInstances.has(instance)) {
+          bootedInstances.add(instance)
+          await bootAdapter(instance)
+        }
+      } catch (err) {
+        if (degraded) throw err
+        await handleAdapterCrash(err)
+        if (closed) throw err
+        continue
+      }
+      try {
+        return await fn(instance)
+      } catch (err) {
+        if (isOperationalError(err) || degraded) throw err
+        await handleAdapterCrash(err)
+        if (closed) throw err
+      }
+    }
+  }
+
+  // ---- 引导: 适配器 boot(可能含 worker 内 v1 全量解析); legacy 模式后台迁移 ----
+  // 每个新适配器实例首次使用时先 boot(崩溃重换的实例也一样); 只有第一次
+  // boot 结果塑造机器状态, 之后的 boot 只为初始化适配器自身(worker store/legacy 内存)。
+
+  let bootApplied = false
+  const bootedInstances = new WeakSet()
+
+  async function bootAdapter(instance) {
+    const startedAt = Date.now()
+    const booted = await instance.boot({ dir: storageDir })
+    if (bootApplied) return booted
+    bootApplied = true
+    const bootMode = booted.mode
+    mode = bootMode === 'empty' ? 'v2' : bootMode
+    sessions = normalizeSessions(booted.sessions)
+    legacyBytes = booted.bytesRead || 0
+    onProfile('tm-boot', `mode=${bootMode} sessions=${sessions.length} bytes=${legacyBytes} duration=${Date.now() - startedAt}ms`)
+    if (bootMode === 'legacy') startMigration()
+    return booted
+  }
+
+  const ready = withAdapter(() => {})
+  // 只读调用方(recordChange/getState)不 await ready; 保证引导失败不被记为未处理拒绝。
+  ready.catch(() => {})
+
+  function startMigration() {
+    if (migrationState === 'running') return migrationPromise
+    migrationState = 'running'
+    const startedAt = Date.now()
+    onProfile('tm-migration-start', `sessions=${sessions.length} bytes=${legacyBytes}`)
+    migrationPromise = (async () => {
+      try {
+        const result = await withAdapter(instance => instance.migrate({}))
+        mode = 'v2'
+        // 迁移期新建/改动过的会话只存在于内存: 合回会话列表, 避免被迁移结果覆盖丢失
+        const liveKeys = new Set([...unpersisted.values()].map(entry => entry.session.key))
+        for (const key of dirtySessions) liveKeys.add(key)
+        const previous = sessions
+        const merged = normalizeSessions(result.sessions).map(session => (
+          liveKeys.has(session.key)
+            ? (previous.find(item => item.key === session.key) || session)
+            : session
+        ))
+        for (const session of previous) {
+          if (!merged.some(item => item.key === session.key)) merged.unshift(session)
+        }
+        merged.sort((left, right) => (right.updatedAt || 0) - (left.updatedAt || 0))
+        sessions = merged
+        if (activeSession) {
+          activeSession = sessions.find(item => item.id === activeSession.id && item.root === activeSession.root) || null
+        }
+        migrationState = 'done'
+        await enqueue(drainBuffered)
+        const stats = result.stats || {}
+        onProfile('tm-migration-complete', `duration=${Date.now() - startedAt}ms checkpoints=${stats.checkpointCount || 0} bytes=${stats.bytesWritten || 0}`)
+      } catch (error) {
+        migrationState = 'failed'
+        console.error('Time machine migration failed:', error)
+        onProfile('tm-migration-error', `reason=${String((error && error.message) || error).slice(0, 120)}`)
+      }
+    })()
+    return migrationPromise
+  }
 
   async function setContext(context = {}) {
+    await ready
     await flush()
     const root = validDirectory(context.root)
     if (!root) {
@@ -33,6 +210,7 @@ function createTimeMachine({ configDir, onChange = () => {}, checkpointDelay = 3
     activeSession = sessions.find(session => session.id === id && session.root === root)
     if (!activeSession) {
       activeSession = {
+        key: sessionKey(id, root),
         id,
         label: String(context.label || '当前工作区'),
         root,
@@ -41,11 +219,13 @@ function createTimeMachine({ configDir, onChange = () => {}, checkpointDelay = 3
         checkpoints: []
       }
       sessions.unshift(activeSession)
-      await trimAndSave()
+      trimSessions()
+      persistSessionMeta(activeSession)
     } else if (context.label) {
       activeSession.label = String(context.label)
       activeSession.updatedAt = Date.now()
-      await trimAndSave()
+      trimSessions()
+      persistSessionMeta(activeSession)
     }
     onChange({ type: 'time-machine-session', state: getState() })
     return getState()
@@ -93,17 +273,109 @@ function createTimeMachine({ configDir, onChange = () => {}, checkpointDelay = 3
         changes,
         git
       }
-      session.checkpoints.unshift(checkpoint)
+      session.checkpoints.unshift(summarizePlus(checkpoint, { withArtifacts: true }))
       session.checkpoints = session.checkpoints.slice(0, MAX_CHECKPOINTS)
       session.updatedAt = checkpoint.timestamp
-      await trimAndSave()
+      unpersisted.set(checkpoint.id, { session, checkpoint })
       onChange({
         type: 'time-machine-checkpoint',
-        checkpoint: summarizeCheckpoint(checkpoint),
+        checkpoint: toV1Summary(session.checkpoints[0]),
         state: getState()
       })
+      if (mode !== 'v2') {
+        // legacy/迁移中: 内存缓冲, v2 激活后由 drainBuffered 补写; v1 文件不再写入
+        if (migrationState === 'failed' && !closed) void startMigration()
+        return checkpoint
+      }
+      try {
+        await drainBuffered(checkpoint.id)
+        await commitCheckpoint(session, checkpoint)
+      } catch (error) {
+        console.error('Time machine checkpoint persist failed:', error)
+        onProfile('tm-commit-failed', `id=${checkpoint.id} code=${(error && error.code) || 'unknown'}`)
+        throw error
+      }
       return checkpoint
     })
+  }
+
+  // 把仍待落库的检查点(重试)与待写元数据的会话按序补写; 单项失败保留待下次。
+  // excludeCheckpointId 用于 flush: 当前检查点随即由调用方显式提交, 避免双写。
+  async function drainBuffered(excludeCheckpointId = null) {
+    if (mode !== 'v2') return
+    for (const session of sessions) {
+      if (!dirtySessions.has(session.key)) continue
+      try {
+        await withAdapter(instance => instance.upsertSession({
+          session: sessionMeta(session),
+          retention: { maxSessions: MAX_SESSIONS }
+        }))
+        dirtySessions.delete(session.key)
+      } catch (error) {
+        console.error('Time machine session persist failed:', error)
+      }
+    }
+    for (const [id, entry] of [...unpersisted.entries()]) {
+      if (id === excludeCheckpointId) continue
+      try {
+        await commitCheckpoint(entry.session, entry.checkpoint)
+      } catch (error) {
+        console.error('Time machine checkpoint persist failed:', error)
+        onProfile('tm-commit-failed', `id=${id} code=${(error && error.code) || 'unknown'}`)
+      }
+    }
+  }
+
+  async function commitCheckpoint(session, checkpoint) {
+    const startedAt = Date.now()
+    const result = await withAdapter(instance => instance.commit({
+      session: sessionMeta(session),
+      checkpoint,
+      retention: { maxSessions: MAX_SESSIONS, maxCheckpoints: MAX_CHECKPOINTS },
+      withArtifacts: true
+    }))
+    unpersisted.delete(checkpoint.id)
+    applyEviction(session, result)
+    onProfile('tm-commit', `duration=${Date.now() - startedAt}ms bytes=${result.bytesWritten}`)
+    return result
+  }
+
+  function applyEviction(session, result) {
+    if (Array.isArray(result.evictedPayloads) && result.evictedPayloads.length) {
+      session.checkpoints = session.checkpoints.filter(
+        summary => !result.evictedPayloads.includes(summary.id)
+      )
+    }
+    if (Array.isArray(result.evictedSessions) && result.evictedSessions.length) {
+      sessions = sessions.filter(item => !result.evictedSessions.includes(item.key))
+    }
+  }
+
+  // 会话元数据写与 flush 提交共用 operationQueue 串行化(v1 trimAndSave 的时序语义:
+  // setContext 的落库先于后续检查点提交, 不会被旧元数据覆盖 updatedAt)。
+  function persistSessionMeta(session) {
+    if (mode !== 'v2') {
+      dirtySessions.add(session.key)
+      return
+    }
+    const pending = enqueue(async () => {
+      try {
+        await withAdapter(instance => instance.upsertSession({
+          session: sessionMeta(session),
+          retention: { maxSessions: MAX_SESSIONS }
+        }))
+      } catch (error) {
+        console.error('Time machine session persist failed:', error)
+      }
+    })
+    persistPromises.add(pending)
+    pending.finally(() => persistPromises.delete(pending))
+  }
+
+  function trimSessions() {
+    sessions = sessions
+      .sort((left, right) => right.updatedAt - left.updatedAt)
+      .slice(0, MAX_SESSIONS)
   }
 
   function getState() {
@@ -118,18 +390,21 @@ function createTimeMachine({ configDir, onChange = () => {}, checkpointDelay = 3
         startedAt: activeSession.startedAt,
         updatedAt: activeSession.updatedAt
       },
-      checkpoints: activeSession.checkpoints.map(summarizeCheckpoint),
-      canFork: activeSession.checkpoints.some(checkpoint => checkpoint.git?.available)
+      checkpoints: activeSession.checkpoints.map(toV1Summary),
+      canFork: activeSession.checkpoints.some(checkpoint => checkpoint.git && checkpoint.git.available)
     }
   }
 
   // 将当前会话的持久化检查点合并为"本轮产物"列表: 每个路径取最新一次变更,
-  // 按时间倒序, 去掉回放所需的 before/after 内容。
+  // 按时间倒序, 去掉回放所需的 before/after 内容(v1 形状: 完整变更条目去内容)。
   function getArtifactChanges(limit = MAX_ARTIFACTS) {
     if (!activeSession) return []
     const byPath = new Map()
-    for (const checkpoint of activeSession.checkpoints) {
-      for (const change of checkpoint.changes) {
+    for (const summary of activeSession.checkpoints) {
+      const artifacts = Array.isArray(summary.artifacts) && summary.artifacts.length
+        ? summary.artifacts
+        : (summary.files || []).map(file => ({ ...file }))
+      for (const change of artifacts) {
         if (isTransientPath(change.path)) continue
         if (byPath.has(change.path)) continue
         byPath.set(change.path, change)
@@ -141,10 +416,25 @@ function createTimeMachine({ configDir, onChange = () => {}, checkpointDelay = 3
       .map(({ beforeContent, afterContent, ...artifact }) => artifact)
   }
 
-  function getCheckpoint(checkpointId) {
+  async function getCheckpoint(checkpointId) {
+    await ready
     if (!activeSession) return null
-    const checkpoint = activeSession.checkpoints.find(item => item.id === checkpointId)
-    if (!checkpoint) return null
+    const summary = activeSession.checkpoints.find(item => item.id === checkpointId)
+    if (!summary) return null
+    const cached = unpersisted.get(checkpointId)
+    let checkpoint
+    try {
+      checkpoint = cached
+        ? cached.checkpoint
+        : await withAdapter(instance => instance.readCheckpoint({ key: activeSession.key, id: checkpointId }))
+    } catch (error) {
+      if (error && error.code === 'TM_CHECKPOINT_NOT_FOUND') return null
+      throw error
+    }
+    return stripGitPayload(checkpoint)
+  }
+
+  function stripGitPayload(checkpoint) {
     return {
       ...checkpoint,
       git: checkpoint.git
@@ -161,17 +451,20 @@ function createTimeMachine({ configDir, onChange = () => {}, checkpointDelay = 3
   }
 
   function forkCheckpoint({ checkpointId, branchName, targetPath = '' }) {
-    const checkpoint = activeSession?.checkpoints.find(item => item.id === checkpointId)
-    if (!checkpoint) throw new Error('时间点不存在或不属于当前任务')
-    if (!checkpoint.git?.available || !checkpoint.git.head) {
+    const summary = activeSession?.checkpoints.find(item => item.id === checkpointId)
+    if (!summary) throw new Error('时间点不存在或不属于当前任务')
+    if (!summary.git?.available || !summary.git?.head) {
       throw new Error('当前项目不是 Git 仓库，无法创建隔离分支')
     }
     const branch = validateBranchName(branchName)
-    const repoRoot = checkpoint.git.repoRoot
-    const target = resolveForkTarget(repoRoot, branch, targetPath)
-    if (fs.existsSync(target)) throw new Error(`目标目录已存在：${target}`)
-
     return enqueue(async () => {
+      const cached = unpersisted.get(checkpointId)
+      const checkpoint = cached
+        ? cached.checkpoint
+        : await withAdapter(instance => instance.readCheckpoint({ key: activeSession.key, id: checkpointId }))
+      const repoRoot = checkpoint.git.repoRoot
+      const target = resolveForkTarget(repoRoot, branch, targetPath)
+      if (fs.existsSync(target)) throw new Error(`目标目录已存在：${target}`)
       await execGit(repoRoot, ['worktree', 'add', '-b', branch, target, checkpoint.git.head])
       try {
         if (checkpoint.git.patch) {
@@ -188,24 +481,36 @@ function createTimeMachine({ configDir, onChange = () => {}, checkpointDelay = 3
   }
 
   async function close() {
-    await flush()
-    await operationQueue
+    if (closed) return
+    closed = true
+    clearTimeout(checkpointTimer)
+    checkpointTimer = null
+    try {
+      // 引导在途(工厂/spawn/boot 未落定)时先等其落定, 否则工厂稍后挂上的
+      // 适配器与 worker 不会被回收(孤儿 worker 拖住进程退出)
+      await ready.catch(() => {})
+      console.error('TMDEBUG close: ready settled')
+      if (migrationState === 'running' && migrationPromise) {
+        await migrationPromise
+      }
+      await flush()
+      console.error('TMDEBUG close: flush done')
+      await enqueue(drainBuffered)
+      console.error('TMDEBUG close: drained')
+      await operationQueue
+      console.error('TMDEBUG close: queue settled')
+      await Promise.all([...persistPromises])
+      console.error('TMDEBUG close: persists settled')
+    } finally {
+      await disposeAdapter()
+      console.error('TMDEBUG close: disposed')
+    }
   }
 
   function enqueue(operation) {
     const result = operationQueue.then(operation, operation)
     operationQueue = result.catch(() => {})
     return result
-  }
-
-  async function trimAndSave() {
-    sessions = sessions
-      .sort((left, right) => right.updatedAt - left.updatedAt)
-      .slice(0, MAX_SESSIONS)
-    await fs.promises.mkdir(storageDir, { recursive: true })
-    const temporaryPath = `${storagePath}.tmp`
-    await fs.promises.writeFile(temporaryPath, JSON.stringify({ version: 1, sessions }, null, 2))
-    await fs.promises.rename(temporaryPath, storagePath)
   }
 
   return {
@@ -217,6 +522,259 @@ function createTimeMachine({ configDir, onChange = () => {}, checkpointDelay = 3
     getCheckpoint,
     forkCheckpoint,
     close
+  }
+}
+
+function toV1Summary(summary) {
+  return {
+    id: summary.id,
+    timestamp: summary.timestamp,
+    title: summary.title,
+    changeCount: summary.changeCount,
+    files: (summary.files || []).map(file => ({
+      path: file.path,
+      name: file.name,
+      type: file.type,
+      ext: file.ext,
+      stats: file.stats
+    })),
+    git: {
+      available: Boolean(summary.git && summary.git.available),
+      branch: (summary.git && summary.git.branch) || '',
+      head: (summary.git && summary.git.head) || '',
+      statusCount: (summary.git && summary.git.statusCount) || 0,
+      error: (summary.git && summary.git.error) || ''
+    }
+  }
+}
+
+// ---- 持久化适配器: 专用 worker(默认) / 进程内降级; 协议见 time-machine-worker.cjs ----
+
+function crashError(err) {
+  const error = err instanceof Error ? err : new Error(String(err))
+  error.machineCrash = true
+  return error
+}
+
+function createTmWorkerAdapter({ onProfile = () => {} } = {}) {
+  const worker = new Worker(path.join(__dirname, 'time-machine-worker.cjs'))
+  let nextId = 1
+  const pending = new Map()
+  let disposed = false
+
+  function failPending(err) {
+    const entries = [...pending.values()]
+    pending.clear()
+    for (const entry of entries) entry.reject(err)
+  }
+
+  worker.on('message', message => {
+    if (message && message.event === 'migrate-progress') {
+      onProfile('tm-migration-session', `id=${message.session.id} checkpoints=${message.checkpoints}`)
+      return
+    }
+    if (message && message.event === 'commit-retry') {
+      onProfile('tm-commit-retry', `attempt=${message.attempt}`)
+      return
+    }
+    const entry = pending.get(message.id)
+    if (!entry) return
+    pending.delete(message.id)
+    if (message.ok) {
+      entry.resolve(message.result)
+      return
+    }
+    const err = new Error(message.error || 'time-machine worker error')
+    if (message.code) err.code = message.code
+    entry.reject(err)
+  })
+  worker.on('error', err => {
+    if (!disposed) failPending(crashError(err))
+  })
+  worker.on('exit', code => {
+    if (disposed || code === 0) return
+    failPending(crashError(new Error(`time-machine worker exited with code ${code}`)))
+  })
+
+  function request(op, payload) {
+    const id = nextId++
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject })
+      try {
+        worker.postMessage({ id, op, payload })
+      } catch (err) {
+        pending.delete(id)
+        reject(err)
+      }
+    })
+  }
+
+  async function dispose() {
+    disposed = true
+    const err = new Error('time-machine worker disposed')
+    err.disposed = true
+    failPending(err)
+    await worker.terminate()
+  }
+
+  return {
+    ping: () => request('ping', {}),
+    boot: payload => request('boot', payload),
+    readV1Legacy: payload => request('readV1Legacy', payload),
+    commit: payload => request('commit', payload),
+    readCheckpoint: payload => request('readCheckpoint', payload),
+    upsertSession: payload => request('upsertSession', payload),
+    migrate: payload => request('migrate', payload),
+    dispose
+  }
+}
+
+function createTmInProcessAdapter({ dir, onProfile = () => {} } = {}) {
+  let store = null
+  let legacy = null
+  let mode = null
+  let queue = Promise.resolve()
+  let disposed = false
+
+  function enqueue(task) {
+    const result = queue.then(task)
+    queue = result.catch(() => {})
+    return result
+  }
+
+  function disposedError() {
+    const err = new Error('time-machine in-process adapter disposed')
+    err.disposed = true
+    return err
+  }
+
+  function ensureStore(directory) {
+    if (!store) {
+      store = createStore({
+        dir: directory,
+        io: { onRetry: info => onProfile('tm-commit-retry', `attempt=${info.attempt}`) }
+      })
+    }
+    return store
+  }
+
+  function legacySummaries() {
+    return legacy.sessions.map(session => ({
+      key: sessionKey(session.id, session.root),
+      id: session.id,
+      label: session.label,
+      root: session.root,
+      startedAt: session.startedAt,
+      updatedAt: session.updatedAt,
+      checkpoints: (session.checkpoints || []).map(checkpoint => summarizePlus(checkpoint, { withArtifacts: true }))
+    }))
+  }
+
+  function readLegacyCheckpoint(payload) {
+    const session = legacy
+      ? legacy.sessions.find(item => sessionKey(item.id, item.root) === payload.key)
+      : null
+    const checkpoint = session
+      ? (session.checkpoints || []).find(item => item.id === payload.id)
+      : null
+    if (!checkpoint) {
+      const error = new Error(`time-machine checkpoint 不存在: ${payload.key}/${payload.id}`)
+      error.code = 'TM_CHECKPOINT_NOT_FOUND'
+      throw error
+    }
+    return checkpoint
+  }
+
+  async function runMigrate() {
+    const source = legacy
+    const result = await store.migrate({
+      onSession: session => onProfile(
+        'tm-migration-session',
+        `id=${session.id} checkpoints=${Array.isArray(session.checkpoints) ? session.checkpoints.length : 0}`
+      ),
+      sourceSessions: source ? source.sessions : null,
+      bytesRead: source ? source.bytesRead : null,
+      withArtifacts: true
+    })
+    if (!result) {
+      const error = new Error('time-machine 迁移失败: v1 数据不可用')
+      error.code = 'TM_MIGRATE_UNAVAILABLE'
+      throw error
+    }
+    legacy = null
+    mode = 'v2'
+    const booted = await store.boot()
+    return { mode: 'v2', sessions: booted.sessions, stats: result }
+  }
+
+  return {
+    ping: async () => {
+      if (disposed) throw disposedError()
+      return { pong: true }
+    },
+    boot: payload => enqueue(async () => {
+      if (disposed) throw disposedError()
+      const instance = ensureStore(payload.dir)
+      const booted = await instance.boot()
+      if (booted.active) {
+        mode = 'v2'
+        legacy = null
+        return { mode: 'v2', sessions: booted.sessions, bytesRead: booted.bytesRead || 0 }
+      }
+      const parsed = await instance.readV1Legacy()
+      if (parsed && parsed.sessions.length) {
+        mode = 'legacy'
+        legacy = { sessions: parsed.sessions, bytesRead: parsed.bytesRead || 0 }
+        return { mode: 'legacy', sessions: legacySummaries(), bytesRead: legacy.bytesRead }
+      }
+      mode = 'empty'
+      legacy = null
+      return { mode: 'empty', sessions: [], bytesRead: 0 }
+    }),
+    readV1Legacy: () => enqueue(async () => {
+      if (disposed) throw disposedError()
+      if (!legacy) return { sessions: [], bytesRead: 0 }
+      return { sessions: legacySummaries(), bytesRead: legacy.bytesRead }
+    }),
+    commit: payload => enqueue(async () => {
+      if (disposed) throw disposedError()
+      return store.commitCheckpoint({
+        session: payload.session,
+        checkpoint: payload.checkpoint,
+        retention: payload.retention,
+        withArtifacts: Boolean(payload.withArtifacts)
+      })
+    }),
+    readCheckpoint: payload => enqueue(async () => {
+      if (disposed) throw disposedError()
+      if (mode === 'legacy') return readLegacyCheckpoint(payload)
+      return store.readCheckpoint({ key: payload.key, id: payload.id })
+    }),
+    upsertSession: payload => enqueue(async () => {
+      if (disposed) throw disposedError()
+      return store.upsertSession({ session: payload.session, retention: payload.retention })
+    }),
+    migrate: () => enqueue(async () => {
+      if (disposed) throw disposedError()
+      return runMigrate()
+    }),
+    dispose: async () => {
+      disposed = true
+    }
+  }
+}
+
+async function defaultTimeMachineAdapterFactory({ dir, onProfile = () => {} } = {}) {
+  let adapter = null
+  try {
+    adapter = createTmWorkerAdapter({ onProfile })
+    await adapter.ping()
+    return adapter
+  } catch (err) {
+    if (adapter) await adapter.dispose().catch(() => {})
+    const reason = String((err && err.message) || err).slice(0, 120)
+    onProfile('tm-worker-fallback', `reason=${reason}`)
+    return createTmInProcessAdapter({ dir, onProfile })
   }
 }
 
@@ -256,29 +814,6 @@ function checkpointTitle(changes) {
     return `${action} ${change.name}`
   }
   return `更新 ${changes.length} 个产物`
-}
-
-function summarizeCheckpoint(checkpoint) {
-  return {
-    id: checkpoint.id,
-    timestamp: checkpoint.timestamp,
-    title: checkpoint.title,
-    changeCount: checkpoint.changes.length,
-    files: checkpoint.changes.map(change => ({
-      path: change.path,
-      name: change.name,
-      type: change.type,
-      ext: change.ext,
-      stats: change.stats
-    })),
-    git: {
-      available: Boolean(checkpoint.git?.available),
-      branch: checkpoint.git?.branch || '',
-      head: checkpoint.git?.head || '',
-      statusCount: checkpoint.git?.status?.length || 0,
-      error: checkpoint.git?.error || ''
-    }
-  }
 }
 
 async function captureGitState(root) {
@@ -463,18 +998,12 @@ function canonicalDirectory(value) {
   return fs.realpathSync.native(resolved)
 }
 
-function loadSessions(storagePath) {
-  try {
-    const stored = JSON.parse(fs.readFileSync(storagePath, 'utf8'))
-    return Array.isArray(stored.sessions) ? stored.sessions : []
-  } catch {
-    return []
-  }
-}
-
 module.exports = {
   createTimeMachine,
   captureGitState,
   ensureSafeWritePath,
-  validateBranchName
+  validateBranchName,
+  createTmWorkerAdapter,
+  createTmInProcessAdapter,
+  defaultTimeMachineAdapterFactory
 }

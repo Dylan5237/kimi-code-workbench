@@ -20,9 +20,11 @@ function sessionKey(id, root) {
   return crypto.createHash('sha1').update(`${String(id)}\0${String(root)}`).digest('hex').slice(0, 16)
 }
 
-// v1 summarizeCheckpoint 形状 + 每个文件条目的 timestamp(getArtifactChanges 排序依赖)
-function summarizePlus(checkpoint) {
-  return {
+// v1 summarizeCheckpoint 形状 + 每个文件条目的 timestamp(getArtifactChanges 排序依赖)。
+// withArtifacts 时额外携带每个变更条目的"去掉内容副本"全量条目(id/diff/size 等),
+// 让主线程重启重建 getArtifactChanges 时无需回读负载; 旧清单无此字段时按 files 兜底。
+function summarizePlus(checkpoint, { withArtifacts = false } = {}) {
+  const summary = {
     id: checkpoint.id,
     timestamp: checkpoint.timestamp,
     title: checkpoint.title,
@@ -43,6 +45,15 @@ function summarizePlus(checkpoint) {
       error: (checkpoint.git && checkpoint.git.error) || ''
     }
   }
+  if (withArtifacts) {
+    summary.artifacts = checkpoint.changes.map(change => artifactEntry(change))
+  }
+  return summary
+}
+
+function artifactEntry(change) {
+  const { beforeContent, afterContent, ...artifact } = change
+  return artifact
 }
 
 function createStore({ dir, io = {} }) {
@@ -99,9 +110,11 @@ function createStore({ dir, io = {} }) {
     }
   }
 
-  async function readManifest(key) {
+  async function readManifest(key, counters = null) {
     try {
-      const parsed = JSON.parse(await fsIo.readFile(manifestPathFor(key), 'utf8'))
+      const raw = await fsIo.readFile(manifestPathFor(key), 'utf8')
+      if (counters) counters.bytesRead += Buffer.byteLength(raw, 'utf8')
+      const parsed = JSON.parse(raw)
       if (!parsed || parsed.id === undefined || parsed.id === null) return null
       return { ...parsed, checkpoints: Array.isArray(parsed.checkpoints) ? parsed.checkpoints : [] }
     } catch {
@@ -109,9 +122,11 @@ function createStore({ dir, io = {} }) {
     }
   }
 
-  async function readIndex() {
+  async function readIndex(counters = null) {
     try {
-      const parsed = JSON.parse(await fsIo.readFile(indexPath, 'utf8'))
+      const raw = await fsIo.readFile(indexPath, 'utf8')
+      if (counters) counters.bytesRead += Buffer.byteLength(raw, 'utf8')
+      const parsed = JSON.parse(raw)
       if (!parsed || parsed.version !== STORE_VERSION || !Array.isArray(parsed.sessions)) return null
       return parsed
     } catch {
@@ -165,13 +180,14 @@ function createStore({ dir, io = {} }) {
 
   async function boot() {
     await removeStrayTemps(v2Dir)
-    const index = await readIndex()
-    if (!index) return { active: false, reason: 'index-missing-or-invalid' }
+    const counters = { bytesRead: 0 }
+    const index = await readIndex(counters)
+    if (!index) return { active: false, reason: 'index-missing-or-invalid', bytesRead: counters.bytesRead }
     const sessions = []
     for (const entry of index.sessions) {
-      const manifest = await readManifest(entry.key)
+      const manifest = await readManifest(entry.key, counters)
       if (!manifest || manifest.id !== entry.id) {
-        return { active: false, reason: `manifest-missing-or-invalid:${entry.key}` }
+        return { active: false, reason: `manifest-missing-or-invalid:${entry.key}`, bytesRead: counters.bytesRead }
       }
       sessions.push({
         key: entry.key,
@@ -184,20 +200,21 @@ function createStore({ dir, io = {} }) {
         checkpoints: manifest.checkpoints
       })
     }
-    return { active: true, sessions }
+    return { active: true, sessions, bytesRead: counters.bytesRead }
   }
 
   async function readV1Legacy() {
     try {
-      const parsed = JSON.parse(await fsIo.readFile(legacyPath, 'utf8'))
+      const raw = await fsIo.readFile(legacyPath, 'utf8')
+      const parsed = JSON.parse(raw)
       if (!parsed || !Array.isArray(parsed.sessions)) return null
-      return { sessions: parsed.sessions }
+      return { sessions: parsed.sessions, bytesRead: Buffer.byteLength(raw, 'utf8') }
     } catch {
       return null
     }
   }
 
-  async function commitCheckpoint({ session, checkpoint, retention = {} }) {
+  async function commitCheckpoint({ session, checkpoint, retention = {}, withArtifacts = false }) {
     const maxSessions = retention.maxSessions === undefined ? DEFAULT_MAX_SESSIONS : retention.maxSessions
     const maxCheckpoints = retention.maxCheckpoints === undefined ? DEFAULT_MAX_CHECKPOINTS : retention.maxCheckpoints
     const counters = { bytesWritten: 0 }
@@ -210,7 +227,7 @@ function createStore({ dir, io = {} }) {
 
     // 2) 清单: 新摘要置顶, 截断到上限
     const existing = await readManifest(key)
-    const combined = [summarizePlus(checkpoint), ...(existing ? existing.checkpoints : [])]
+    const combined = [summarizePlus(checkpoint, { withArtifacts }), ...(existing ? existing.checkpoints : [])]
     const manifest = buildManifest(session, combined.slice(0, maxCheckpoints))
     await publish(manifestPathFor(key), JSON.stringify(manifest), counters)
     const evictedPayloads = combined.slice(maxCheckpoints).map(summary => summary.id)
@@ -255,7 +272,8 @@ function createStore({ dir, io = {} }) {
     }
   }
 
-  async function upsertSession({ session }) {
+  async function upsertSession({ session, retention = {} }) {
+    const maxSessions = retention.maxSessions === undefined ? null : retention.maxSessions
     const counters = { bytesWritten: 0 }
     const key = sessionKey(session.id, session.root)
     await fsIo.mkdir(checkpointDirFor(key), { recursive: true })
@@ -266,25 +284,38 @@ function createStore({ dir, io = {} }) {
     const entries = (index ? index.sessions : []).filter(entry => entry.key !== key)
     entries.push(indexEntry(key, manifest))
     const sorted = sortByUpdatedAt(entries)
-    await publish(indexPath, JSON.stringify({ version: STORE_VERSION, sessions: sorted }), counters)
-    return { bytesWritten: counters.bytesWritten }
+    const evictedSessions = maxSessions === null ? [] : sorted.slice(maxSessions).map(entry => entry.key)
+    await publish(
+      indexPath,
+      JSON.stringify({ version: STORE_VERSION, sessions: maxSessions === null ? sorted : sorted.slice(0, maxSessions) }),
+      counters
+    )
+    for (const evictedKey of evictedSessions) {
+      await fsIo.rm(path.join(sessionsDir, evictedKey), { recursive: true, force: true }).catch(() => {})
+    }
+    return { bytesWritten: counters.bytesWritten, evictedSessions }
   }
 
-  async function migrate({ onSession = () => {} } = {}) {
-    let raw
-    try {
-      raw = await fsIo.readFile(legacyPath, 'utf8')
-    } catch {
-      return null
-    }
-    let parsed
-    try {
-      parsed = JSON.parse(raw)
-    } catch {
-      return null
+  async function migrate({ onSession = () => {}, sourceSessions = null, bytesRead = null, withArtifacts = false } = {}) {
+    let parsed = null
+    let measuredBytes = bytesRead
+    if (Array.isArray(sourceSessions)) {
+      parsed = { sessions: sourceSessions }
+    } else {
+      let raw
+      try {
+        raw = await fsIo.readFile(legacyPath, 'utf8')
+      } catch {
+        return null
+      }
+      try {
+        parsed = JSON.parse(raw)
+      } catch {
+        return null
+      }
+      measuredBytes = Buffer.byteLength(raw, 'utf8')
     }
     if (!parsed || !Array.isArray(parsed.sessions)) return null
-    const bytesRead = Buffer.byteLength(raw, 'utf8')
     const counters = { bytesWritten: 0 }
     let checkpointCount = 0
     let skippedExisting = 0
@@ -309,7 +340,7 @@ function createStore({ dir, io = {} }) {
           const payload = await compress(Buffer.from(JSON.stringify(checkpoint), 'utf8'))
           await publish(target, payload, counters)
         }
-        summaries.push(summarizePlus(checkpoint))
+        summaries.push(summarizePlus(checkpoint, { withArtifacts }))
         checkpointCount += 1
       }
       const manifest = buildManifest(session, summaries.slice(0, DEFAULT_MAX_CHECKPOINTS))
@@ -322,7 +353,7 @@ function createStore({ dir, io = {} }) {
     return {
       sessionCount: sessions.length,
       checkpointCount,
-      bytesRead,
+      bytesRead: measuredBytes === null ? 0 : measuredBytes,
       bytesWritten: counters.bytesWritten,
       skippedExisting
     }
@@ -331,4 +362,4 @@ function createStore({ dir, io = {} }) {
   return { boot, readV1Legacy, commitCheckpoint, readCheckpoint, upsertSession, migrate }
 }
 
-module.exports = { createStore, sessionKey }
+module.exports = { createStore, sessionKey, summarizePlus }
