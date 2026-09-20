@@ -12,6 +12,7 @@ const {
   createTmInProcessAdapter,
   defaultTimeMachineAdapterFactory
 } = require('../src/viewer/time-machine.cjs')
+const { MAX_LATEST_ARTIFACTS_BYTES } = require('../src/viewer/latest-artifacts.cjs')
 
 function git(cwd, args) {
   return execFileSync('git', ['-C', cwd, ...args], {
@@ -435,4 +436,172 @@ test('close 后迟到操作不得复活适配器: 无属主 worker 会永久拖�
   // 语义断言: 关停后 flush/读取都是 no-op 而非"复活后照样写"
   assert.equal(await machine.flush(), null)
   assert.equal(await machine.getCheckpoint('does-not-exist'), null)
+})
+
+// ---- #43 R1/R2/R3 契约(真实 worker 适配器, 端到端) ----
+
+test('R1/R2 契约: 落盘清单内容自由, 产物走每会话侧车且只对 active session 懒加载', async t => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'kimi-tmv2-r12-'))
+  const configDir = path.join(tempRoot, 'config')
+  await fs.mkdir(configDir, { recursive: true })
+  const rootA = path.join(tempRoot, 'ws-a')
+  const rootB = path.join(tempRoot, 'ws-b')
+  await fs.mkdir(rootA, { recursive: true })
+  await fs.mkdir(rootB, { recursive: true })
+
+  const secretA = 'AAA-CONTENT-'.repeat(200)
+  const secretB = 'BBB-CONTENT-'.repeat(200)
+  const machine = createTimeMachine({ configDir, checkpointDelay: 10 })
+  await machine.setContext({ id: 'kimi:r12-a', label: '任务 A', root: rootA })
+  record(machine, makeArtifact('a1', 'a.md', 1000), '', secretA)
+  await machine.flush()
+  await machine.setContext({ id: 'kimi:r12-b', label: '任务 B', root: rootB })
+  record(machine, makeArtifact('b1', 'b.md', 2000), '', secretB)
+  await machine.flush()
+  // 回到 A: 比对"重启前"的产物集
+  await machine.setContext({ id: 'kimi:r12-a', label: '任务 A', root: rootA })
+  const beforeA = machine.getArtifactChanges()
+  assert.equal(beforeA.length, 1)
+  await machine.close()
+
+  const v2Dir = path.join(configDir, 'time-machine', 'v2')
+  const indexText = await fs.readFile(path.join(v2Dir, 'index.json'), 'utf8')
+  const index = JSON.parse(indexText)
+  const keyA = index.sessions.find(entry => entry.id === 'kimi:r12-a').key
+  const keyB = index.sessions.find(entry => entry.id === 'kimi:r12-b').key
+  const manifestAText = await fs.readFile(path.join(v2Dir, 'sessions', keyA, 'manifest.json'), 'utf8')
+
+  // 1) 清单/索引里不含任何内容片段
+  assert.equal(manifestAText.includes('AAA-CONTENT-'), false)
+  assert.equal(indexText.includes('AAA-CONTENT-'), false)
+  assert.equal(indexText.includes(secretB), false)
+  // 2) 清单条目形状 = v1 摘要(无 artifacts / diff)
+  const manifestA = JSON.parse(manifestAText)
+  assert.equal(manifestA.checkpoints.length, 1)
+  assert.equal(Object.hasOwn(manifestA.checkpoints[0], 'artifacts'), false)
+  assert.equal(Object.hasOwn(manifestA.checkpoints[0], 'diff'), false)
+  assert.deepEqual(
+    Object.keys(manifestA.checkpoints[0]).sort(),
+    ['changeCount', 'files', 'git', 'id', 'timestamp', 'title']
+  )
+  // 3) 清单只引用侧车
+  assert.equal(manifestA.latestArtifacts.count, 1)
+  assert.equal(manifestA.latestArtifacts.path, 'latest.json.gz')
+  assert.equal(await fileExists(path.join(v2Dir, 'sessions', keyA, 'latest.json.gz')), true)
+  assert.equal(await fileExists(path.join(v2Dir, 'sessions', keyB, 'latest.json.gz')), true)
+
+  // 4) 重启: 只有 active session 的侧车被加载
+  const profiles = []
+  const reloaded = createTimeMachine({
+    configDir,
+    checkpointDelay: 10,
+    onProfile: (label, detail) => profiles.push(`${label} ${detail}`)
+  })
+  t.after(async () => { await reloaded.close() })
+  t.after(() => fs.rm(tempRoot, { recursive: true, force: true }))
+  await reloaded.setContext({ id: 'kimi:r12-a', label: '任务 A', root: rootA })
+
+  const loads = profiles.filter(entry => entry.startsWith('tm-latest-artifacts-load '))
+  assert.equal(loads.length, 1, `只应加载当前活动会话的侧车: ${loads.join(' | ')}`)
+  assert.ok(loads[0].includes('id=kimi:r12-a'), loads[0])
+  assert.match(loads[0], /state=loaded/)
+  assert.match(loads[0], /items=1/)
+  assert.match(loads[0], /bytes=\d+/)
+  assert.match(loads[0], /duration=\d+ms/)
+  // 画像只记规模与耗时, 不含内容
+  assert.equal(profiles.join('\n').includes('AAA-CONTENT-'), false)
+  assert.equal(profiles.join('\n').includes('a.md'), false)
+
+  // 5) 重启前后产物集完全一致(id/diff/顺序/字段)
+  const afterA = reloaded.getArtifactChanges()
+  assert.deepEqual(afterA, beforeA)
+  assert.equal(afterA[0].diff.length > 0, true)
+
+  // 6) 切到另一个会话时才加载它自己的侧车(每会话独立, 不互相搬运)
+  await reloaded.setContext({ id: 'kimi:r12-b', label: '任务 B', root: rootB })
+  const loadsAfterSwitch = profiles.filter(entry => entry.startsWith('tm-latest-artifacts-load '))
+  assert.equal(loadsAfterSwitch.length, 2)
+  assert.ok(loadsAfterSwitch[1].includes('id=kimi:r12-b'), loadsAfterSwitch[1])
+  const changesB = reloaded.getArtifactChanges()
+  assert.equal(changesB.length, 1)
+  assert.equal(changesB[0].path, 'b.md')
+})
+
+test('R3 契约: 端到端字节预算生效且可观测, 单条 diff 不被截断', async t => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'kimi-tmv2-r3-'))
+  const configDir = path.join(tempRoot, 'config')
+  await fs.mkdir(configDir, { recursive: true })
+
+  const profiles = []
+  const machine = createTimeMachine({
+    configDir,
+    checkpointDelay: 10,
+    onProfile: (label, detail) => profiles.push(`${label} ${detail}`)
+  })
+  t.after(async () => { await machine.close() })
+  t.after(() => fs.rm(tempRoot, { recursive: true, force: true }))
+  await machine.setContext({ id: 'kimi:r3', label: '预算', root: tempRoot })
+
+  // 40 条各约 200 KiB 的 diff 文本 ≈ 8 MiB 序列化体积 > 4 MiB 预算
+  const chunk = 'l'.repeat(200 * 1024)
+  for (let i = 0; i < 40; i += 1) {
+    const artifact = makeArtifact(`big${i}`, `src/big${i}.md`, 1000 + i)
+    machine.recordChange({
+      artifact: { ...artifact, diff: [{ type: 'add', text: chunk }] },
+      beforeContent: '',
+      afterContent: chunk
+    })
+  }
+  await machine.flush()
+
+  const changes = machine.getArtifactChanges()
+  const bytes = Buffer.byteLength(JSON.stringify(changes), 'utf8')
+  assert.ok(bytes <= MAX_LATEST_ARTIFACTS_BYTES, `产物集 ${bytes} 字节应 ≤ 预算 ${MAX_LATEST_ARTIFACTS_BYTES}`)
+  assert.ok(changes.length < 40, `应按预算裁剪: ${changes.length} 条`)
+  assert.ok(changes.length > 1, '预算应能容纳不止一条')
+  // 保留的条目逐条完整 —— 绝不截断 diff 内容
+  for (const change of changes) {
+    assert.equal(change.diff[0].text.length, chunk.length, `${change.path} 的 diff 被截断了`)
+  }
+  // 舍弃有画像, 且区分"条目数上限"与"字节预算"
+  const trimmed = profiles.filter(entry => entry.startsWith('tm-latest-artifacts-trimmed '))
+  assert.equal(trimmed.length, 1, trimmed.join(' | '))
+  assert.match(trimmed[0], /byBytes=\d+/)
+  assert.match(trimmed[0], /byCount=0/)
+  assert.match(trimmed[0], new RegExp(`budget=${MAX_LATEST_ARTIFACTS_BYTES}`))
+  assert.equal(profiles.join('\n').includes(chunk.slice(0, 64)), false, '画像不得包含文件内容')
+  // 提交/加载画像也带规模
+  assert.ok(profiles.some(entry => /^tm-commit .*latest=\d+/.test(entry)), '提交画像应记录侧车字节')
+})
+
+test('R2/retention 契约: 检查点被保留策略淘汰后, 其派生产物同时从内存与侧车消失', async t => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'kimi-tmv2-retain-'))
+  const configDir = path.join(tempRoot, 'config')
+  await fs.mkdir(configDir, { recursive: true })
+
+  const machine = createTimeMachine({ configDir, checkpointDelay: 10 })
+  await machine.setContext({ id: 'kimi:retain', label: '保留', root: tempRoot })
+  // MAX_CHECKPOINTS = 40, 多写一条触发最旧检查点逐出
+  for (let i = 0; i < 41; i += 1) {
+    record(machine, makeArtifact(`rt${i}`, `src/f${i}.md`, 1000 + i), '', `body-${i}`)
+    await machine.flush()
+  }
+  const live = machine.getArtifactChanges()
+  assert.equal(live.some(change => change.path === 'src/f0.md'), false, '被逐出检查点的产物不得留在本轮产物里')
+  assert.equal(live.some(change => change.path === 'src/f40.md'), true)
+  assert.equal(live.length, 40)
+  await machine.close()
+
+  // 重启后同样看不到: 侧车是重写过的, 不是只在内存里过滤
+  const reloaded = createTimeMachine({ configDir, checkpointDelay: 10 })
+  t.after(async () => { await reloaded.close() })
+  t.after(() => fs.rm(tempRoot, { recursive: true, force: true }))
+  await reloaded.setContext({ id: 'kimi:retain', label: '保留', root: tempRoot })
+  const after = reloaded.getArtifactChanges()
+  assert.deepEqual(after.map(change => change.path), live.map(change => change.path))
+  assert.equal(after.some(change => change.path === 'src/f0.md'), false)
+  // 被逐出检查点的负载文件本身也已删除 —— 侧车不引用幽灵检查点
+  const key = (await fs.readdir(path.join(configDir, 'time-machine', 'v2', 'sessions')))[0]
+  const payloads = await fs.readdir(path.join(configDir, 'time-machine', 'v2', 'sessions', key, 'checkpoints'))
+  assert.equal(payloads.length, 40)
 })

@@ -4,17 +4,19 @@ const { execFile } = require('node:child_process')
 const { Worker } = require('node:worker_threads')
 const { createLineDiff } = require('./diff.cjs')
 const { createStore, sessionKey, summarizePlus } = require('./time-machine-store.cjs')
+const {
+  deriveLatestArtifacts,
+  isTransientPath,
+  MAX_LATEST_ARTIFACTS,
+  MAX_LATEST_ARTIFACTS_BYTES
+} = require('./latest-artifacts.cjs')
 
 const MAX_SESSIONS = 20
 const MAX_CHECKPOINTS = 40
-const MAX_ARTIFACTS = 100
 const MAX_PATCH_BYTES = 8 * 1024 * 1024
 const MAX_UNTRACKED_BYTES = 10 * 1024 * 1024
 const MAX_UNTRACKED_FILE_BYTES = 2 * 1024 * 1024
 const MAX_CRASH_RESTARTS = 2
-const TRANSIENT_DIR_PREFIXES = ['tmp-', 'temp-', 'tmp_', 'temp_']
-const TRANSIENT_FILE_SUFFIXES = ['.tmp', '.draft.md', '.draft.json', '.draft.html']
-const TRANSIENT_DIR_NAMES = new Set(['tmp'])
 const OPERATIONAL_CODES = new Set(['TM_PUBLISH_FAILED', 'TM_CHECKPOINT_NOT_FOUND', 'TM_CHECKPOINT_CORRUPT'])
 
 // 关闭期错误: 与 workspace-observer 的 closedError 同形(.closed 标记),
@@ -33,7 +35,9 @@ function createTimeMachine({
   onProfile = () => {}
 }) {
   const storageDir = path.join(configDir, 'time-machine')
-  // 主线程内存 = 会话元数据 + 摘要(summaryPlus, 含去内容副本的 artifact 条目)。
+  // 主线程内存 = 会话元数据 + 瘦身摘要(summaryPlus: 只含元数据与 files[]) +
+  // "当前活动会话"的产物派生视图。清单不再承载 diff, 因此重启后会话摘要恒为常量级;
+  // 产物视图只对 active session 存在, 且只在它被激活时由 worker 懒加载(#43 R1/R2)。
   // 完整负载只在 flush 构建瞬间与未落库缓冲(unpersisted)中存在于主线程。
   let sessions = []
   let activeSession = null
@@ -72,8 +76,34 @@ function createTimeMachine({
   function normalizeSessions(list) {
     return (Array.isArray(list) ? list : []).map(session => ({
       ...session,
-      checkpoints: Array.isArray(session.checkpoints) ? session.checkpoints : []
+      checkpoints: Array.isArray(session.checkpoints) ? session.checkpoints : [],
+      // "本轮产物"派生视图。重启后为空 —— 需要时由 loadLatestArtifacts 懒加载
+      // (只对 active session, 见 setContext)。
+      latestArtifacts: [],
+      latestLoaded: false
     }))
+  }
+
+  // 只读当前活动会话的产物侧车。全局 boot 绝不走这里: 否则 20 个会话的 diff 又会在
+  // 启动时涌回主线程 —— 那正是 R1/R2 要消除的 warm boot 峰值。
+  async function loadLatestArtifacts(session) {
+    if (closed || !session || session.latestLoaded) return
+    session.latestLoaded = true // 先置位: 并发 setContext 只应触发一次加载
+    const startedAt = Date.now()
+    let result
+    try {
+      result = await withAdapter(instance => instance.readLatestArtifacts({ key: session.key }))
+    } catch (error) {
+      onProfile('tm-latest-artifacts-load', `id=${session.id} state=error code=${(error && error.code) || 'unknown'} duration=${Date.now() - startedAt}ms`)
+      return
+    }
+    const artifacts = Array.isArray(result && result.artifacts) ? result.artifacts : []
+    session.latestArtifacts = artifacts
+    // 不记文件名列表、不记内容 —— 只记规模与耗时
+    onProfile(
+      'tm-latest-artifacts-load',
+      `id=${session.id} state=${(result && result.state) || 'loaded'} items=${artifacts.length} bytes=${(result && result.bytes) || 0} duration=${Date.now() - startedAt}ms`
+    )
   }
 
   // ---- 适配器生命周期与崩溃策略: 非操作性错误 → 销毁重造(≤2 次), 之后进程内降级 ----
@@ -239,7 +269,10 @@ function createTimeMachine({
         root,
         startedAt: Date.now(),
         updatedAt: Date.now(),
-        checkpoints: []
+        checkpoints: [],
+        latestArtifacts: [],
+        // 新会话尚无侧车, 无需加载(重启后它会从 boot 恢复, 那时才懒加载)
+        latestLoaded: true
       }
       sessions.unshift(activeSession)
       trimSessions()
@@ -250,20 +283,11 @@ function createTimeMachine({
       trimSessions()
       persistSessionMeta(activeSession)
     }
+    // 唯一的懒加载点: 当前活动会话的产物侧车。setContext 在 closed 时已提前返回,
+    // 因此这里的加载不可能在关停之后复活适配器。
+    await loadLatestArtifacts(activeSession)
     onChange({ type: 'time-machine-session', state: getState() })
     return getState()
-  }
-
-  function isTransientPath(value) {
-    const segments = String(value || '').replace(/\\\\/g, '/').split('/')
-    return segments.some(segment => {
-      const lower = segment.toLowerCase()
-      if (TRANSIENT_DIR_NAMES.has(lower)) return true
-      if (TRANSIENT_DIR_PREFIXES.some(prefix => lower.startsWith(prefix))) return true
-      if (TRANSIENT_FILE_SUFFIXES.some(suffix => lower.endsWith(suffix))) return true
-      if (lower.endsWith('~')) return true
-      return false
-    })
   }
 
   function recordChange({ artifact, beforeContent = '', afterContent = '' }) {
@@ -304,9 +328,25 @@ function createTimeMachine({
         changes,
         git
       }
-      session.checkpoints.unshift(summarizePlus(checkpoint, { withArtifacts: true }))
+      session.checkpoints.unshift(summarizePlus(checkpoint))
       session.checkpoints = session.checkpoints.slice(0, MAX_CHECKPOINTS)
       session.updatedAt = checkpoint.timestamp
+      // 本轮产物 = 新检查点(最新) + 既有派生集(可能含重启前从侧车载入的部分), 复用与
+      // v1 getArtifactChanges 同序的 latest-per-path 合并。已被保留策略挤出的检查点所属
+      // 条目一并剔除 —— 否则侧车会"复活"重启后本不该再出现的旧产物。
+      const survivors = new Set(session.checkpoints.map(summary => summary.id))
+      const merged = mergeLatestArtifacts(
+        session.latestArtifacts.filter(artifact => !artifact.checkpointId || survivors.has(artifact.checkpointId)),
+        checkpoint
+      )
+      session.latestArtifacts = merged.artifacts
+      // 两个上限(条目数 / 字节预算)的舍弃都绝不静默: 有取舍就记入画像
+      if (merged.dropped > 0) {
+        onProfile(
+          'tm-latest-artifacts-trimmed',
+          `id=${session.id} dropped=${merged.dropped} byCount=${merged.droppedByCount} byBytes=${merged.droppedByBytes} candidates=${merged.candidates} bytes=${merged.bytes} budget=${MAX_LATEST_ARTIFACTS_BYTES} oversized=${merged.oversized ? 1 : 0}`
+        )
+      }
       unpersisted.set(checkpoint.id, { session, checkpoint })
       onChange({
         type: 'time-machine-checkpoint',
@@ -363,11 +403,14 @@ function createTimeMachine({
       session: sessionMeta(session),
       checkpoint,
       retention: { maxSessions: MAX_SESSIONS, maxCheckpoints: MAX_CHECKPOINTS },
-      withArtifacts: true
+      // 产物侧车随提交落盘(worker 侧写 sessions/<key>/latest.json.gz), 清单只留引用。
+      // 成本 = 当前会话的派生集(≤ MAX_LATEST_ARTIFACTS 条 / ≤ 显式字节预算), 与会话数、
+      // 历史长度无关 —— 不扫描、不重写其它会话。
+      latestArtifacts: session.latestArtifacts
     }))
     unpersisted.delete(checkpoint.id)
     applyEviction(session, result)
-    onProfile('tm-commit', `duration=${Date.now() - startedAt}ms bytes=${result.bytesWritten}`)
+    onProfile('tm-commit', `duration=${Date.now() - startedAt}ms bytes=${result.bytesWritten} latest=${result.latestArtifactsBytes || 0}`)
     return result
   }
 
@@ -376,8 +419,13 @@ function createTimeMachine({
       session.checkpoints = session.checkpoints.filter(
         summary => !result.evictedPayloads.includes(summary.id)
       )
+      // 派生视图同样逐出: 被淘汰检查点的产物不再属于"本轮产物"(与 v1 全量扫描口径一致)
+      session.latestArtifacts = session.latestArtifacts.filter(
+        artifact => !artifact.checkpointId || !result.evictedPayloads.includes(artifact.checkpointId)
+      )
     }
     if (Array.isArray(result.evictedSessions) && result.evictedSessions.length) {
+      // 会话目录(含其 latest.json.gz)已由 store 整体删除, 内存侧只需摘除
       sessions = sessions.filter(item => !result.evictedSessions.includes(item.key))
     }
   }
@@ -426,25 +474,15 @@ function createTimeMachine({
     }
   }
 
-  // 将当前会话的持久化检查点合并为"本轮产物"列表: 每个路径取最新一次变更,
-  // 按时间倒序, 去掉回放所需的 before/after 内容(v1 形状: 完整变更条目去内容)。
-  function getArtifactChanges(limit = MAX_ARTIFACTS) {
+  // "本轮产物"(v1 语义: 每个路径取最新一次变更, 时间倒序, 去 before/after 内容副本,
+  // 上限 MAX_LATEST_ARTIFACTS 条且受显式字节预算约束)。
+  //
+  // 与 v1 的差别只在*实现*: 过去每次调用都全量重扫会话内检查点的 fat 摘要, 现在读的是
+  // 已合并好的 activeSession.latestArtifacts —— 它在 flush 时增量维护, 重启后由 worker
+  // 从该会话的侧车懒加载。合并规则仍是同一份实现(latest-artifacts.cjs), 契约不变。
+  function getArtifactChanges(limit = MAX_LATEST_ARTIFACTS) {
     if (!activeSession) return []
-    const byPath = new Map()
-    for (const summary of activeSession.checkpoints) {
-      const artifacts = Array.isArray(summary.artifacts) && summary.artifacts.length
-        ? summary.artifacts
-        : (summary.files || []).map(file => ({ ...file }))
-      for (const change of artifacts) {
-        if (isTransientPath(change.path)) continue
-        if (byPath.has(change.path)) continue
-        byPath.set(change.path, change)
-      }
-    }
-    return [...byPath.values()]
-      .sort((left, right) => right.timestamp - left.timestamp)
-      .slice(0, limit)
-      .map(({ beforeContent, afterContent, ...artifact }) => artifact)
+    return activeSession.latestArtifacts.slice(0, limit)
   }
 
   async function getCheckpoint(checkpointId) {
@@ -564,6 +602,15 @@ function createTimeMachine({
   }
 }
 
+// 增量合并: 新检查点(最新)在前, 既有派生集作为"更旧的检查点"接在其后 —— 与 v1
+// getArtifactChanges 全量扫描的扫描序等价, 因此两者结果一致。
+function mergeLatestArtifacts(existing, checkpoint) {
+  return deriveLatestArtifacts([
+    { id: checkpoint.id, artifacts: checkpoint.changes },
+    { artifacts: existing }
+  ])
+}
+
 function toV1Summary(summary) {
   return {
     id: summary.id,
@@ -662,6 +709,7 @@ function createTmWorkerAdapter({ onProfile = () => {} } = {}) {
     readV1Legacy: payload => request('readV1Legacy', payload),
     commit: payload => request('commit', payload),
     readCheckpoint: payload => request('readCheckpoint', payload),
+    readLatestArtifacts: payload => request('readLatestArtifacts', payload),
     upsertSession: payload => request('upsertSession', payload),
     migrate: payload => request('migrate', payload),
     dispose
@@ -705,8 +753,21 @@ function createTmInProcessAdapter({ dir, onProfile = () => {} } = {}) {
       root: session.root,
       startedAt: session.startedAt,
       updatedAt: session.updatedAt,
-      checkpoints: (session.checkpoints || []).map(checkpoint => summarizePlus(checkpoint, { withArtifacts: true }))
+      checkpoints: (session.checkpoints || []).map(checkpoint => summarizePlus(checkpoint))
     }))
+  }
+
+  function readLatestArtifacts(payload) {
+    if (mode === 'legacy') {
+      if (!legacy) return { state: 'missing', artifacts: [], bytes: 0, fileBytes: 0, duration: 0 }
+      const session = legacy.sessions.find(item => sessionKey(item.id, item.root) === payload.key)
+      if (!session) return { state: 'missing', artifacts: [], bytes: 0, fileBytes: 0, duration: 0 }
+      const derived = deriveLatestArtifacts(
+        (session.checkpoints || []).map(checkpoint => ({ id: checkpoint.id, artifacts: checkpoint.changes }))
+      )
+      return { state: 'derived-legacy', artifacts: derived.artifacts, bytes: derived.bytes, fileBytes: 0, duration: 0 }
+    }
+    return store.readLatest({ key: payload.key })
   }
 
   function readLegacyCheckpoint(payload) {
@@ -732,8 +793,7 @@ function createTmInProcessAdapter({ dir, onProfile = () => {} } = {}) {
         `id=${session.id} checkpoints=${Array.isArray(session.checkpoints) ? session.checkpoints.length : 0}`
       ),
       sourceSessions: source ? source.sessions : null,
-      bytesRead: source ? source.bytesRead : null,
-      withArtifacts: true
+      bytesRead: source ? source.bytesRead : null
     })
     if (!result) {
       const error = new Error('time-machine 迁移失败: v1 数据不可用')
@@ -781,13 +841,17 @@ function createTmInProcessAdapter({ dir, onProfile = () => {} } = {}) {
         session: payload.session,
         checkpoint: payload.checkpoint,
         retention: payload.retention,
-        withArtifacts: Boolean(payload.withArtifacts)
+        latestArtifacts: Array.isArray(payload.latestArtifacts) ? payload.latestArtifacts : null
       })
     }),
     readCheckpoint: payload => enqueue(async () => {
       if (disposed) throw disposedError()
       if (mode === 'legacy') return readLegacyCheckpoint(payload)
       return store.readCheckpoint({ key: payload.key, id: payload.id })
+    }),
+    readLatestArtifacts: payload => enqueue(async () => {
+      if (disposed) throw disposedError()
+      return readLatestArtifacts(payload)
     }),
     upsertSession: payload => enqueue(async () => {
       if (disposed) throw disposedError()

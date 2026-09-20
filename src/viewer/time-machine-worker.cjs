@@ -9,8 +9,18 @@
 
 const { parentPort } = require('node:worker_threads')
 const { createStore, sessionKey, summarizePlus } = require('./time-machine-store.cjs')
+const { deriveLatestArtifacts } = require('./latest-artifacts.cjs')
 
-const OPS = new Set(['ping', 'boot', 'readV1Legacy', 'commit', 'readCheckpoint', 'upsertSession', 'migrate'])
+const OPS = new Set([
+  'ping',
+  'boot',
+  'readV1Legacy',
+  'commit',
+  'readCheckpoint',
+  'readLatestArtifacts',
+  'upsertSession',
+  'migrate'
+])
 
 let store = null
 let legacy = null // { sessions, bytesRead } —— boot 解析出的 v1 全量, 迁移后释放
@@ -40,7 +50,7 @@ function legacySummaries() {
     root: session.root,
     startedAt: session.startedAt,
     updatedAt: session.updatedAt,
-    checkpoints: (session.checkpoints || []).map(checkpoint => summarizePlus(checkpoint, { withArtifacts: true }))
+    checkpoints: (session.checkpoints || []).map(checkpoint => summarizePlus(checkpoint))
   }))
 }
 
@@ -78,8 +88,31 @@ async function opCommit(payload = {}) {
     session: payload.session,
     checkpoint: payload.checkpoint,
     retention: payload.retention,
-    withArtifacts: Boolean(payload.withArtifacts)
+    // 本轮产物由主线程派生后随提交下发, 落成每会话独立侧车(#43 R2)
+    latestArtifacts: Array.isArray(payload.latestArtifacts) ? payload.latestArtifacts : null
   })
+}
+
+// 只有"成为当前活动会话"的那一个会话会调用本 op —— 全局 boot 绝不读侧车。
+async function opReadLatestArtifacts(payload = {}) {
+  if (mode === 'legacy') {
+    // v1 尚未迁移: 直接在 worker 内从已解析的 v1 会话派生(与迁移期共用同一份派生实现),
+    // 不落盘、不额外读盘。
+    if (!legacy) return { state: 'missing', artifacts: [], bytes: 0, fileBytes: 0, duration: 0 }
+    const session = legacy.sessions.find(item => sessionKey(item.id, item.root) === payload.key)
+    if (!session) return { state: 'missing', artifacts: [], bytes: 0, fileBytes: 0, duration: 0 }
+    const derived = deriveLatestArtifacts(
+      (session.checkpoints || []).map(checkpoint => ({ id: checkpoint.id, artifacts: checkpoint.changes }))
+    )
+    return {
+      state: 'derived-legacy',
+      artifacts: derived.artifacts,
+      bytes: derived.bytes,
+      fileBytes: 0,
+      duration: 0
+    }
+  }
+  return store.readLatest({ key: payload.key })
 }
 
 async function opReadCheckpoint(payload = {}) {
@@ -113,8 +146,7 @@ async function opMigrate() {
       checkpoints: Array.isArray(session.checkpoints) ? session.checkpoints.length : 0
     }),
     sourceSessions: source ? source.sessions : null,
-    bytesRead: source ? source.bytesRead : null,
-    withArtifacts: true
+    bytesRead: source ? source.bytesRead : null
   })
   if (!result) {
     const error = new Error('time-machine 迁移失败: v1 数据不可用')
@@ -133,6 +165,7 @@ const HANDLERS = {
   readV1Legacy: opReadV1Legacy,
   commit: opCommit,
   readCheckpoint: opReadCheckpoint,
+  readLatestArtifacts: opReadLatestArtifacts,
   upsertSession: opUpsertSession,
   migrate: opMigrate
 }
