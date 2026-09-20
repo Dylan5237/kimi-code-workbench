@@ -17,6 +17,14 @@ const TRANSIENT_FILE_SUFFIXES = ['.tmp', '.draft.md', '.draft.json', '.draft.htm
 const TRANSIENT_DIR_NAMES = new Set(['tmp'])
 const OPERATIONAL_CODES = new Set(['TM_PUBLISH_FAILED', 'TM_CHECKPOINT_NOT_FOUND', 'TM_CHECKPOINT_CORRUPT'])
 
+// 关闭期错误: 与 workspace-observer 的 closedError 同形(.closed 标记),
+// 供调用方区分"机器已关闭"与"持久化失败", 不触发崩溃重启策略。
+function closedError() {
+  const error = new Error('time-machine 已关闭')
+  error.closed = true
+  return error
+}
+
 function createTimeMachine({
   configDir,
   onChange = () => {},
@@ -45,6 +53,11 @@ function createTimeMachine({
   let restartCount = 0
   let degraded = false
   let closed = false
+  // 适配器已回收标记: close 的 finally 处置完适配器后置位。此后任何路径都不得
+  // 再创建适配器 —— 迟到的操作若复活出一个新 worker, 该 worker 将没有属主
+  // (close 已跑完唯一的 disposeAdapter), 会以孤儿线程永久拖住进程退出。
+  let teardownDone = false
+  let closePromise = null
 
   function sessionMeta(session) {
     return {
@@ -66,16 +79,19 @@ function createTimeMachine({
   // ---- 适配器生命周期与崩溃策略: 非操作性错误 → 销毁重造(≤2 次), 之后进程内降级 ----
 
   function ensureAdapter() {
+    // 单一咽喉点: 所有持久化操作都经此获取适配器。回收完成后一律拒绝,
+    // 使"关闭后不再产生新属主资源"成为结构性保证, 而非依赖各调用方自觉。
+    if (teardownDone) return Promise.reject(closedError())
     if (adapter) return Promise.resolve(adapter)
     if (!adapterPromise) {
       const epoch = adapterEpoch
       adapterPromise = Promise.resolve()
         .then(() => adapterFactory({ dir: storageDir, onProfile }))
         .then(instance => {
-          if (epoch !== adapterEpoch) {
+          if (epoch !== adapterEpoch || teardownDone) {
             // 机器已在工厂在途期间关闭: 立即回收迟到实例, 避免孤儿 worker
             void instance.dispose().catch(() => {})
-            throw new Error('time-machine closed during adapter creation')
+            throw closedError()
           }
           adapter = instance
           return instance
@@ -94,6 +110,11 @@ function createTimeMachine({
   }
 
   async function handleAdapterCrash(err) {
+    if (closed) {
+      // 关闭中不再重建: 仅回收当前适配器, 由 close() 的 finally 收尾。
+      await disposeAdapter()
+      return
+    }
     restartCount += 1
     const reason = String((err && err.message) || err).slice(0, 120)
     onProfile('tm-worker-restart', `attempt=${restartCount} reason=${reason}`)
@@ -110,6 +131,7 @@ function createTimeMachine({
   }
 
   async function withAdapter(fn) {
+    if (teardownDone) throw closedError()
     for (;;) {
       let instance
       try {
@@ -119,7 +141,7 @@ function createTimeMachine({
           await bootAdapter(instance)
         }
       } catch (err) {
-        if (degraded) throw err
+        if (err.closed || degraded) throw err
         await handleAdapterCrash(err)
         if (closed) throw err
         continue
@@ -127,7 +149,7 @@ function createTimeMachine({
       try {
         return await fn(instance)
       } catch (err) {
-        if (isOperationalError(err) || degraded) throw err
+        if (err.closed || isOperationalError(err) || degraded) throw err
         await handleAdapterCrash(err)
         if (closed) throw err
       }
@@ -199,6 +221,7 @@ function createTimeMachine({
   }
 
   async function setContext(context = {}) {
+    if (closed) return null
     await ready
     await flush()
     const root = validDirectory(context.root)
@@ -244,7 +267,9 @@ function createTimeMachine({
   }
 
   function recordChange({ artifact, beforeContent = '', afterContent = '' }) {
-    if (!activeSession || !artifact) return
+    // 关闭后到达的变更(如产物防抖回调在读取在途时跨过 close)直接丢弃:
+    // 不再记账、不再武装 checkpoint 定时器, 避免把关停后的写入重新排进队列。
+    if (closed || !activeSession || !artifact) return
     if (isTransientPath(artifact.path)) return
     pendingChanges.push({
       ...artifact,
@@ -257,7 +282,13 @@ function createTimeMachine({
       }, checkpointDelay)
   }
 
+  // 对外 flush: 关闭后不再接受新的冲刷请求(仅 close() 自身的收尾走 flushPending)。
   function flush() {
+    if (closed) return Promise.resolve(null)
+    return flushPending()
+  }
+
+  function flushPending() {
     clearTimeout(checkpointTimer)
     checkpointTimer = null
     if (!activeSession || !pendingChanges.length) return Promise.resolve(null)
@@ -417,6 +448,8 @@ function createTimeMachine({
   }
 
   async function getCheckpoint(checkpointId) {
+    // 关闭后不读盘: 负载读取必须经适配器, 而适配器已不可(再)创建。
+    if (closed) return null
     await ready
     if (!activeSession) return null
     const summary = activeSession.checkpoints.find(item => item.id === checkpointId)
@@ -451,6 +484,7 @@ function createTimeMachine({
   }
 
   function forkCheckpoint({ checkpointId, branchName, targetPath = '' }) {
+    if (closed) throw closedError()
     const summary = activeSession?.checkpoints.find(item => item.id === checkpointId)
     if (!summary) throw new Error('时间点不存在或不属于当前任务')
     if (!summary.git?.available || !summary.git?.head) {
@@ -480,31 +514,36 @@ function createTimeMachine({
     })
   }
 
-  async function close() {
-    if (closed) return
+  // 幂等且可重复 await: 并发/重复调用共享同一个收尾 promise, 使第二个调用方
+  // 也能等到适配器真正回收完成(而不是立即返回一个仍在终止中的假完成)。
+  function close() {
+    if (closePromise) return closePromise
     closed = true
     clearTimeout(checkpointTimer)
     checkpointTimer = null
-    try {
-      // 引导在途(工厂/spawn/boot 未落定)时先等其落定, 否则工厂稍后挂上的
-      // 适配器与 worker 不会被回收(孤儿 worker 拖住进程退出)
-      await ready.catch(() => {})
-      console.error('TMDEBUG close: ready settled')
-      if (migrationState === 'running' && migrationPromise) {
-        await migrationPromise
+    closePromise = (async () => {
+      try {
+        // 引导在途(工厂/spawn/boot 未落定)时先等其落定, 否则工厂稍后挂上的
+        // 适配器与 worker 不会被回收(孤儿 worker 拖住进程退出)
+        await ready.catch(() => {})
+        if (migrationState === 'running' && migrationPromise) {
+          await migrationPromise
+        }
+        await flushPending()
+        await enqueue(drainBuffered)
+        await operationQueue
+        await Promise.all([...persistPromises])
+      } finally {
+        try {
+          await disposeAdapter()
+        } finally {
+          // 最后一步置位: 从此刻起 ensureAdapter/withAdapter 一律拒绝,
+          // 保证关闭后不再出现任何无属主的 worker。
+          teardownDone = true
+        }
       }
-      await flush()
-      console.error('TMDEBUG close: flush done')
-      await enqueue(drainBuffered)
-      console.error('TMDEBUG close: drained')
-      await operationQueue
-      console.error('TMDEBUG close: queue settled')
-      await Promise.all([...persistPromises])
-      console.error('TMDEBUG close: persists settled')
-    } finally {
-      await disposeAdapter()
-      console.error('TMDEBUG close: disposed')
-    }
+    })()
+    return closePromise
   }
 
   function enqueue(operation) {

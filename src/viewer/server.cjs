@@ -226,11 +226,16 @@ function startServer({ port = 0, configDir, defaultRoot = '', authToken = crypto
     clearTimeout(artifactTimers.get(relativePath))
     artifactTimers.set(relativePath, setTimeout(async () => {
       artifactTimers.delete(relativePath)
+      // 防抖回调是异步的: readArtifactDocument 在途时 server.close() 可能已跑完。
+      // 无守卫时回调会在关停后恢复执行, 把变更喂进已关闭的 timeMachine —— 后者若
+      // 被唤醒去持久化, 会复活出一个无人回收的 worker 线程, 永久拖住进程退出。
+      if (closed) return
       const previous = artifactSnapshot.get(relativePath) || null
       const artifactRoot = rootForPath(relativePath)
       const current = artifactRoot
         ? await readArtifactDocument(artifactRoot, relativePath)
         : null
+      if (closed) return
       if (sameArtifactDocument(previous, current)) {
         // 内容未变时仍刷新 mtime 基线, 否则恢复兜底会因 mtime 差异重复调度
         if (previous && current) artifactSnapshot.set(relativePath, current)
