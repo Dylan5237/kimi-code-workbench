@@ -62,7 +62,16 @@ const HTML_PREVIEW_CSP = [
   "base-uri 'self'"
 ].join('; ')
 
-function startServer({ port = 0, configDir, defaultRoot = '', authToken = crypto.randomBytes(32).toString('hex'), onProfile = null, createObserver = null }) {
+function startServer({
+  port = 0,
+  configDir,
+  defaultRoot = '',
+  authToken = crypto.randomBytes(32).toString('hex'),
+  onProfile = null,
+  createObserver = null,
+  // 测试可经此注入观测用的假机器(与 createObserver 同一形状的可选注入点)。
+  createTimeMachine: timeMachineFactory = createTimeMachine
+}) {
   const configPath = path.join(configDir, 'viewer-config.json')
   const stored = readJson(configPath)
   let root = validDirectory(defaultRoot)
@@ -75,8 +84,11 @@ function startServer({ port = 0, configDir, defaultRoot = '', authToken = crypto
     ? stored.recentRoots.filter(validDirectory).slice(0, 10)
     : []
   const clients = new Set()
-  const timeMachine = createTimeMachine({
+  const timeMachine = timeMachineFactory({
     configDir,
+    // 画像标记(tm-boot / tm-commit / tm-worker-restart ...)需要往上冒到
+    // viewer-context.log, 否则时间机的启动/提交/重启代价在宿主侧不可见。
+    onProfile: onProfile || (() => {}),
     onChange(message) {
       broadcast(message)
     }
@@ -477,7 +489,15 @@ function startServer({ port = 0, configDir, defaultRoot = '', authToken = crypto
     }
 
     if (url.pathname === '/api/time-machine/checkpoint') {
-      const checkpoint = timeMachine.getCheckpoint(url.searchParams.get('id') || '')
+      // v2 起检查点负载按需从 worker 读取, getCheckpoint 是异步的: 漏掉 await
+      // 会把 Promise 当成负载(永远真值, 且 JSON 序列化成 {}), 404 分支永不生效。
+      // 检查点不存在时 getCheckpoint 自行归一为 null → 保持 v1 的 404 语义。
+      let checkpoint
+      try {
+        checkpoint = await timeMachine.getCheckpoint(url.searchParams.get('id') || '')
+      } catch (error) {
+        return sendJson(response, 500, { error: error.message })
+      }
       return checkpoint
         ? sendJson(response, 200, checkpoint)
         : sendJson(response, 404, { error: '时间点不存在' })

@@ -247,7 +247,14 @@ app.whenReady().then(async () => {
     configDir: app.getPath('userData'),
     onProfile: (label, details) => {
       startupMark(label, details)
-      if (label.startsWith('viewer-')) logViewerContext('viewer-runtime', { label, details })
+      // #43: 时间机画像(tm-*)与 viewer 控制面画像共用这一出口, 两类都落
+      // viewer-context.log, 使"启动耗时/增量提交字节数/崩溃重启次数"在宿主侧可观测。
+      // 安全性: tm-* 的 details 只是计数/耗时/模式/错误码摘要 —— 不含检查点正文、
+      // 不含 token、不含用户文档路径(会话 key 是 sha1 摘要, 失败摘要只带自有的
+      // configDir 路径与错误码), 因此可安全落盘。
+      if (label.startsWith('viewer-') || label.startsWith('tm-')) {
+        logViewerContext('viewer-runtime', { label, details })
+      }
     }
   })
   startupMark('viewer-server-ready')
