@@ -56,14 +56,18 @@ test('startServer resolves with HTTP surface before the initial watcher baseline
     await server.close()
     await fs.rm(tempRoot, { recursive: true, force: true })
   })
+  // 时间机的 tm-* 标记从 #43 起也走 onProfile 出口, 其到达时刻取决于 worker
+  // 引导耗时, 与 viewer 控制面标记的相对顺序不确定; 本用例只锁 viewer 标记序列,
+  // 故先滤掉 tm-* (tm-* 的冒泡由 '时间机画像标记冒泡到 server 的 onProfile' 覆盖)。
+  const viewerMarks = () => marks.filter(mark => !mark.startsWith('tm-'))
 
   // 解析时 HTTP 面已可用, 但初始快照/监听基线尚未完成 (快照需等待文件 I/O)
-  assert.deepEqual(marks, ['viewer-listener-ready'])
+  assert.deepEqual(viewerMarks(), ['viewer-listener-ready'])
   const rootInfo = await viewerFetch(server, '/api/root').then(response => response.json())
   assert.equal(rootInfo.root, projectDir)
 
   await server.whenWatcherReady()
-  assert.deepEqual(marks, ['viewer-listener-ready', 'viewer-snapshot-ready', 'viewer-watcher-ready'])
+  assert.deepEqual(viewerMarks(), ['viewer-listener-ready', 'viewer-snapshot-ready', 'viewer-watcher-ready'])
 })
 
 test('same-root session arm waits for the deferred baseline before recording (#23)', async t => {
@@ -469,4 +473,103 @@ test('excludes transient directories and process files from tree and artifacts',
   const paths = session.changes.map(change => change.path)
   assert.ok(paths.some(p => p.includes('real.md')), '正式文件变更应出现在产物')
   assert.ok(!paths.some(p => p.includes('throwaway') || p.includes('draft') || p.includes('backup')), '临时/过程文件不应出现在产物')
+})
+
+test('server.close 跨过产物防抖读盘后不再写入已关闭的时间机', async t => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'kimi-viewer-close-race-'))
+  const configDir = path.join(tempRoot, 'config')
+  const projectDir = path.join(tempRoot, 'project')
+  const targetName = 'race-target.md'
+  await fs.mkdir(projectDir, { recursive: true })
+  await fs.writeFile(path.join(projectDir, 'README.md'), '# Baseline')
+
+  // 产物防抖回调里唯一的 await 边界就是 readArtifactDocument 的读盘: 在此处装闸,
+  // 把回调精确停在"读盘已返回、recordChange 尚未调用"的窗口里, 使 race 可确定复现。
+  const originalReadFile = fsSync.promises.readFile
+  let armed = false
+  let releaseRead = () => {}
+  let markEntered = () => {}
+  const gate = new Promise(resolve => { releaseRead = resolve })
+  const entered = new Promise(resolve => { markEntered = resolve })
+  let gated = false
+  fsSync.promises.readFile = async function patchedReadFile(...args) {
+    const result = await originalReadFile.apply(this, args)
+    if (armed && !gated && String(args[0]).endsWith(targetName)) {
+      gated = true
+      markEntered()
+      await gate
+    }
+    return result
+  }
+
+  const recordChanges = []
+  let machineOptions = null
+  let machineClosed = false
+  const fakeTimeMachine = {
+    setContext: async () => null,
+    recordChange: change => { recordChanges.push(change) },
+    getArtifactChanges: () => [],
+    getState: () => ({ checkpoints: [] }),
+    getCheckpoint: async () => null,
+    forkCheckpoint: () => {},
+    close: async () => { machineClosed = true }
+  }
+
+  t.after(async () => {
+    releaseRead() // 断言失败时也要放行, 否则回调永远停在闸上
+    fsSync.promises.readFile = originalReadFile
+    await fs.rm(tempRoot, { recursive: true, force: true })
+  })
+
+  const server = await startServer({
+    port: 0,
+    configDir,
+    defaultRoot: projectDir,
+    createTimeMachine: options => {
+      machineOptions = options
+      return fakeTimeMachine
+    }
+  })
+  t.after(() => server.close())
+  await server.setConversationContext({ id: 'session:close-race', label: '关停竞态', root: projectDir })
+  await server.whenWatcherReady()
+
+  armed = true
+  await fs.writeFile(path.join(projectDir, targetName), '# After\n')
+  await entered // 防抖已触发, 回调停在读盘返回之后
+  // 关停: artifactTimers 中该条目已被回调自身删除, clearTimeout 无从取消, 回调仍在途
+  await server.close()
+  releaseRead()
+  await new Promise(resolve => setTimeout(resolve, 50))
+
+  assert.equal(machineClosed, true)
+  assert.deepEqual(recordChanges, [], '关停后到达的产物变更不得再写入时间机')
+})
+
+test('时间机画像标记冒泡到 server 的 onProfile', async t => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'kimi-viewer-tm-profile-'))
+  const configDir = path.join(tempRoot, 'config')
+  const projectDir = path.join(tempRoot, 'project')
+  await fs.mkdir(projectDir, { recursive: true })
+  await fs.writeFile(path.join(projectDir, 'README.md'), '# Baseline')
+
+  const marks = []
+  const server = await startServer({
+    port: 0,
+    configDir,
+    defaultRoot: projectDir,
+    onProfile: (label, detail) => marks.push(`${label} ${detail}`)
+  })
+  t.after(async () => {
+    await server.close()
+    await fs.rm(tempRoot, { recursive: true, force: true })
+  })
+  await server.setConversationContext({ id: 'session:tm-profile', label: '画像', root: projectDir })
+  await server.close()
+
+  // 时间机在创建时即 boot(ready 引导), 其 tm-* 标记必须经 server 的 onProfile 出口
+  assert.ok(
+    marks.some(mark => mark.startsWith('tm-boot ')),
+    `期望看到 tm-boot 标记, 实际: ${JSON.stringify(marks)}`
+  )
 })

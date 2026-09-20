@@ -194,8 +194,12 @@ test('A→B 切换: 过期 arm 被代际守卫丢弃, 恢复路径按当前根�
   assert.equal(server.root, dirB, '当前根必须是 B')
   assert.equal(state.armCalls.length, 2)
   // A 的 arm 解析后被代际守卫整体丢弃(不装 watcher、不广播基线),
-  // 因此只应有 B 的一对快照/监听就绪画像
-  assert.deepEqual(marks, ['viewer-listener-ready', 'viewer-snapshot-ready', 'viewer-watcher-ready'])
+  // 因此只应有 B 的一对快照/监听就绪画像。时间机的 tm-* 标记从 #43 起也走同一个
+  // onProfile 出口, 到达时刻取决于 worker 引导耗时(先后不确定), 故先滤掉。
+  assert.deepEqual(
+    marks.filter(mark => !mark.startsWith('tm-')),
+    ['viewer-listener-ready', 'viewer-snapshot-ready', 'viewer-watcher-ready']
+  )
 
   const sse = connectSse(server)
   t.after(sse.close)

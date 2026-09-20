@@ -9,7 +9,8 @@ import test from 'node:test'
 const require = createRequire(import.meta.url)
 const {
   createTimeMachine,
-  createTmInProcessAdapter
+  createTmInProcessAdapter,
+  defaultTimeMachineAdapterFactory
 } = require('../src/viewer/time-machine.cjs')
 
 function git(cwd, args) {
@@ -35,6 +36,10 @@ function makeArtifact(id, file, timestamp, type = 'modified') {
 
 function record(machine, artifact, before, after) {
   machine.recordChange({ artifact, beforeContent: before, afterContent: after })
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms))
 }
 
 async function fileExists(target) {
@@ -370,4 +375,64 @@ test('close 排空: flush 后 close, 新引导可见检查点; 测试进程退�
   assert.equal(state.checkpoints[0].files[0].path, 'z.md')
   await fresh.close()
   // 到达此处即说明没有未终止的 worker 拖住测试运行器
+})
+
+test('close 后迟到操作不得复活适配器: 无属主 worker 会永久拖住进程退出', async t => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'kimi-tmv2-postclose-'))
+  const configDir = path.join(tempRoot, 'config')
+  await fs.mkdir(configDir, { recursive: true })
+
+  // 用真实 worker 适配器并统计创建/回收, 复现的是退出挂死的真实机理:
+  // close() 只会跑一次 disposeAdapter, 此后任何路径再创建适配器, 该实例就没有
+  // 属主 —— 未终止的 worker 线程不在 activeHandles/activeResources 里, 进程既不
+  // 抛出也不退出, 只会被 test runner 在超时后 SIGTERM(exitCode 143)。
+  const created = []
+  const disposed = new Set()
+  const machine = createTimeMachine({
+    configDir,
+    checkpointDelay: 10,
+    adapterFactory: options => defaultTimeMachineAdapterFactory(options).then(instance => {
+      created.push(instance)
+      const dispose = instance.dispose.bind(instance)
+      return {
+        ...instance,
+        dispose: async () => {
+          disposed.add(instance)
+          await dispose()
+        }
+      }
+    })
+  })
+  t.after(async () => {
+    // 断言失败时也不能留下孤儿 worker, 否则测试进程同样会卡在退出阶段
+    for (const instance of created) {
+      if (!disposed.has(instance)) await instance.dispose().catch(() => {})
+    }
+    await fs.rm(tempRoot, { recursive: true, force: true })
+  })
+
+  await machine.setContext({ id: 'kimi:post-close', label: '关闭后', root: tempRoot })
+  record(machine, makeArtifact('pc1', 'a.md', 1000), '', 'a')
+  await machine.flush()
+  await machine.close()
+
+  const createdAtClose = created.length
+  assert.ok(createdAtClose >= 1)
+  assert.equal(disposed.size, createdAtClose, 'close 必须回收已创建的适配器')
+
+  // 关停后到达的写入/冲刷/读取。真实来源是 server 的产物防抖回调跨越了 close():
+  // 读盘在途时关停, 回调恢复后仍会调用 recordChange, 旧实现即在此时复活适配器。
+  record(machine, makeArtifact('pc2', 'b.md', 2000), '', 'b')
+  await machine.flush()
+  await machine.getCheckpoint('does-not-exist')
+  // 给"已武装的 checkpoint 定时器"留出触发窗口(checkpointDelay=10ms, 取 80ms
+  // 留足三个数量级余量): 这是让旧实现的缺陷显形的复现窗口, 不是掩盖竞态。
+  await sleep(80)
+
+  // 主断言: 关停后不得再出现无属主的适配器实例(即孤儿 worker)
+  assert.equal(created.length, createdAtClose, `关闭后不得再创建适配器 (created=${created.length})`)
+  assert.equal(disposed.size, created.length, '每个被创建过的适配器都必须被回收')
+  // 语义断言: 关停后 flush/读取都是 no-op 而非"复活后照样写"
+  assert.equal(await machine.flush(), null)
+  assert.equal(await machine.getCheckpoint('does-not-exist'), null)
 })
